@@ -137,7 +137,17 @@ class ToolBridge:
                 async def host_call(tool, params):
                     bound = await self.dispatch(token, {'action':'bind_turn'})
                     return await self.dispatch(token, {'tool':tool,'params':params,'call_id':str(uuid4()),'turn_nonce':bound['turn_nonce']})
-                return ctor(**kwargs, host_call=host_call)
+                async def host_turn_state():
+                    return await self.dispatch(token, {'action':'turn_state'})
+                # Pass optional bridge_config & host_turn_state when supported (preserves custom test subclasses).
+                import inspect as _inspect
+                sig = _inspect.signature(ctor)
+                extra = {}
+                if 'bridge_config' in sig.parameters or any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+                    extra['bridge_config'] = {'url': self.url, 'token': token}
+                if 'host_turn_state' in sig.parameters or any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+                    extra['host_turn_state'] = host_turn_state
+                return ctor(**kwargs, host_call=host_call, **extra)
             return ctor(**kwargs, **options)
         return TeamSessions(self.bus.workspace, timeout=timeout, agent_factory=agent_factory, registry=registry)
 
@@ -158,13 +168,14 @@ class ToolBridge:
         try:
             agent_cfg = self.bus.workspace.agent(aid)
             role = agent_cfg.role
-            is_native_cli = agent_cfg.runtime in ('claude-code', 'codex')
+            ws_native_mcp = agent_cfg.runtime in ('claude-code', 'codex') and os.getenv('AGENTHUB_NATIVE_CLI_WORKSPACE') == '1'
+            is_native_proposal_only = agent_cfg.runtime in ('claude-code', 'codex') and not ws_native_mcp
             task_meta = await asyncio.to_thread(self.bus.store.task_meta_info, delivery.task_id)
             assigned_role = task_meta.get('assigned_role')
             task_mode = task_meta.get('mode', 'auto')
             if role == 'worker':
                 if delivery.sender is None:
-                    if is_native_cli:
+                    if is_native_proposal_only:
                         guidance = (
                             'You are the dynamic Coordinator for this Run in the AgentHub multi-agent pool. '
                             'All agents in the supplied agents list (Claude Code, Codex, Pi) are general-purpose full-capability engineers who can plan, read/write files, run tests, and review — there are NO fixed role silos. '
@@ -173,17 +184,18 @@ class ToolBridge:
                             '(2) If multi-part or parallelizable, decompose it via the "plan_tasks" array in your final JSON output (do NOT look for a plan_tasks tool; Host executes your JSON proposal after you finish): invent a clear per-task "role" (e.g. "Backend Engineer", "Docs Author", "QA Reviewer"), set "recipient" to "auto" (Host auto-picks idle workers) or a specific agent ID, set "mode" to "write" or "read", and optionally add a final synthesis task for yourself with "depends_on" listing the worker task keys.'
                         )
                     else:
+                        mcp_hint = ' (via the connected agenthub MCP server tools)' if ws_native_mcp else ''
                         guidance = (
-                            'You are the dynamic Coordinator for this Run in the AgentHub multi-agent pool. '
-                            'All agents in list_agents (Claude Code, Codex, Pi) are general-purpose full-capability engineers who can plan, read/write files, run tests, and review — there are NO fixed role silos. '
-                            'Dynamically decide the best execution strategy for this user goal: '
-                            '(1) If simple/self-contained, solve it directly in the workspace and finish with complete_task. '
-                            '(2) If multi-part or parallelizable, decompose it with plan_tasks: invent a clear per-task "role" for each subtask (e.g. "Backend Impl", "Test Engineer", "Code Reviewer", "Docs"), choose "recipient": "auto" (Host auto-picks idle workers) or a specific agent ID, set "mode": "write" or "read", and optionally add a final synthesis task for yourself with depends_on pointing to the worker tasks. '
-                            'After creating the plan, finish your local turn with complete_task; Host will run ready workers in parallel and wake downstream/synthesis tasks automatically when dependencies finish.'
+                            f'You are the dynamic Coordinator for this Run in the AgentHub multi-agent pool. '
+                            f'All agents in list_agents (Claude Code, Codex, Pi) are general-purpose full-capability engineers who can plan, read/write files, run tests, and review — there are NO fixed role silos. '
+                            f'Dynamically decide the best execution strategy for this user goal{mcp_hint}: '
+                            '(1) If simple/self-contained, solve it directly in the workspace and call complete_task. '
+                            '(2) If multi-part or parallelizable, call plan_tasks in real time: invent a clear per-task "role" for each subtask (e.g. "Backend Engineer", "QA Engineer", "Docs Author"), choose "recipient": "auto" (Host auto-picks idle workers) or a specific agent ID, set "mode": "write" or "read", and optionally add a final synthesis task for yourself with depends_on pointing to the worker tasks. '
+                            'After calling plan_tasks, call complete_task to finish your local turn; Host will run ready workers in parallel and wake downstream/synthesis tasks automatically when dependencies finish.'
                         )
                 else:
                     role_label = assigned_role or 'General Engineer'
-                    if is_native_cli:
+                    if is_native_proposal_only:
                         guidance = (
                             f'You are a dispatched AgentHub worker. Your dynamically assigned role for THIS task is: "{role_label}" (mode={task_mode}). '
                             'Complete this specific task directly in the workspace using your workspace tools (never mutate files if mode="read"). '
@@ -194,8 +206,8 @@ class ToolBridge:
                         guidance = (
                             f'You are a dispatched AgentHub worker. Your dynamically assigned role for THIS task is: "{role_label}" (mode={task_mode}). '
                             'Focus on completing this specific task directly in the workspace (read/write/test as appropriate for your mode; never mutate files if mode="read"). '
-                            'Do not assume fixed roles or spawn unnecessary subtasks unless truly needed. Use update_task_note for brief progress updates if helpful, '
-                            'then finish with complete_task reporting concrete files modified/verified and findings (if your task includes review/verification, set review_verdict to "pass" or "fail" based on real evidence).'
+                            'Do not assume fixed roles or spawn unnecessary subtasks unless truly needed. Call update_task_note for brief progress updates if helpful, '
+                            'then call complete_task reporting concrete files modified/verified and findings (if your task includes review/verification, set review_verdict to "pass" or "fail" based on real evidence).'
                         )
             else:
                 guidance = {
@@ -209,7 +221,7 @@ class ToolBridge:
             contract=await asyncio.to_thread(self.bus.store.completion_contract,delivery.workspace_id,delivery.run_id)
             contract_text=json.dumps(contract,ensure_ascii=False)
             dep_results = await self.bus.dependency_results(delivery)
-            if is_native_cli:
+            if is_native_proposal_only:
                 text = (
                     f'Current task from {delivery.sender or "user"}. {guidance} '
                     'Do not wait, sleep, or poll for other agents. '
@@ -291,6 +303,8 @@ class ToolBridge:
                 raise PermissionError('Stale turn')
             if body == {'action':'bind_turn'}:
                 return {'turn_nonce':turn.nonce}
+            if body == {'action':'turn_state'}:
+                return {'turn_nonce':turn.nonce, 'has_completion':turn.completion is not None, 'completion':turn.completion}
             if not isinstance(body, dict) or set(body) != {'tool','call_id','params','turn_nonce'}:
                 raise ValueError('Invalid tool envelope')
             if not isinstance(body['turn_nonce'],str) or not secrets.compare_digest(turn.nonce,body['turn_nonce']):

@@ -60,9 +60,15 @@ def evaluate(contract, tasks, root, reviewers=()):
         # Check the latest review attestation; a later unsuccessful reviewer turn
         # invalidates the earlier attestation, and changed files invalidate a pass.
         turns=[t for t in tasks if t['recipient'] in reviewers]
-        last=turns[-1] if turns else None
+        if len(set(reviewers)) > 1:
+            reviewed=[t for t in turns if isinstance((t['result'] or {}).get('review'), dict)]
+            last=reviewed[-1] if reviewed else (turns[-1] if turns else None)
+            later_fail=bool(last and any(t['recipient']==last['recipient'] and t['status']!='succeeded' for t in turns[turns.index(last)+1:]))
+        else:
+            last=turns[-1] if turns else None
+            later_fail=False
         attestation=(last['result'] or {}).get('review') if last else None
-        passed=bool(last and last['status']=='succeeded' and attestation and attestation.get('verdict')=='pass' and attestation.get('artifacts')==artifacts and all(artifacts.values()))
+        passed=bool(last and not later_fail and last['status']=='succeeded' and attestation and attestation.get('verdict')=='pass' and attestation.get('artifacts')==artifacts and all(artifacts.values()))
         checks.append({'kind':'review_attestation','target':last['recipient'] if last else 'reviewer','passed':passed,'evidence':attestation})
     return {'status':'passed' if all(c['passed'] for c in checks) else 'incomplete','checks':checks,
             'scope':'Agent execution, file presence and reviewer attestation only; semantic quality and file provenance not independently verified'}

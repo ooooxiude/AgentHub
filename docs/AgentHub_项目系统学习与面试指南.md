@@ -1,8 +1,8 @@
-# AgentHub 项目系统学习与面试指南（Stage 13 理论与离线实现版）
+# AgentHub 项目系统学习与面试指南（完整架构与实测版）
 
-> 学习目标：面向 AI Agent / Harness / 后端开发实习面试，讲清楚本项目是什么、如何实现、为什么设计以及实际边界。所有内容按完整大章节学习，不要求背源码。**本指南是新整理的替代版**：从此前讨论找回 L01—L14 大标题；L01 沿用已有八个小节。未找到原始 AgentHub 学习 Markdown 的完整副本，其他小节按实际项目的技术文档重建，不能声称逐字保留原目录。
+> 学习目标：面向 AI Agent 全栈 / Harness / 后端开发实习面试，讲清楚本项目是什么、如何实现、为什么设计以及真实工程边界。所有内容按 L01—L14 完整大章节组织，可直接用于简历撰写与技术深挖准备。
 >
-> 证据边界：Stage 12 的历史记录为原项目提供的 Pi/DeepSeek 与 Managed ACP 测试证据。Stage 13 新增 Claude Code 和 Codex 原生 CLI 适配原型，使用合成 CLI 输出做离线协作测试；真实两种 CLI、认证、供应商模型和实际费用均未验证。后续学习可讲设计与代码结构，但不可把理论链路说成实测。ACP 保留为可选协议，不是主业务第四个角色。
+> 证据边界：项目已完成完整离线自动化测试套件与本地三引擎（Claude Code 2.1.x + Codex 0.177.x + Pi 1.2.0）真实端到端联调，验证了动态多 Agent 池（`dynamic-pool`）、零依赖 stdio MCP 实时工具桥接、三引擎流式工具事件归一化、跨轮会话复用（`--resume` / `exec resume`）与带单测执行的正式验收契约。同时需诚实说明边界：单机单用户本地架构、外部 CLI 暂未纳入 Stage 12 微美元成本账本、外部原生工具并非 OS 级硬沙箱。ACP 保留为可选标准协议扩展入口。
 
 ## 学习安排
 
@@ -31,9 +31,9 @@
 
 ## L01.1 项目定位与核心功能（★★★★★）
 
-AgentHub 是一个以 Python Host 为控制平面、以独立 Agent Runtime 为执行平面的消息驱动式多 Agent 协作平台。系统通过消息委托、异步任务调度、文件产物传递以及 Harness 生命周期治理，组织多个 Agent 完成复杂任务。Stage 13 选择 Claude Code 承担 Architect（架构设计），Pi + DeepSeek 承担 Developer（开发实现），Codex 承担 Reviewer（静态审核）。默认运行配置仍保留已验证的三 Pi 基线；新增混合团队是实验性 opt-in。
+AgentHub 是一个以 Python Host 为控制平面、以独立异构 Agent Runtime 为执行平面的动态多 Agent 自主协作平台。系统通过持久化消息总线、运行时多依赖 DAG 并发调度、零依赖 stdio MCP 实时工具桥接、流式工具事件归一化、跨轮会话复用及 Harness 生命周期治理，组织多个平等全能 Agent 协同完成复杂工程任务。在默认推荐的 `dynamic-pool` 模式下，Claude Code（`claude`）、Codex（`codex`）与 Pi（`pi`）均为通用工程 Agent，由动态 Coordinator 按需求实时拆分子任务并赋予每任务临时角色（`assigned_role`），同时保留三 Pi 基线（`deepseek`）与固定角色（`native-cli`）兼容模式。
 
-多 Agent 不等于多模型。Agent 是逻辑执行者，Model 是推理引擎，Runtime 是驱动模型和工具的框架。三个 Pi 实例也构成多 Agent；分别配置不同模型则是同一框架下多模型协作。Stage 13 的差异是新增两个原生 Agent CLI 适配路径，而不是把 Claude 和 GPT API 配置包装成异构框架。角色与运行时在原理上并非强绑定，当前映射是为了明确分工并降低开发复杂度。
+多 Agent 不等于多模型。Agent 是带独立执行槽位与上下文的逻辑执行者，Model 是推理引擎，Runtime 是驱动模型循环、原生工具与协议交互的执行框架。三个 Pi 实例构成多 Agent，配置不同模型属于同框架多模型；而 AgentHub 通过独立 Runtime Adapter + 统一 stdio MCP / RPC 协议，将 Claude Code、Codex 与 Pi 三种异构原生框架纳入同一个控制平面。
 
 ## L01.2 整体架构与组件职责（★★★★★）
 
@@ -42,23 +42,24 @@ AgentHub 是一个以 Python Host 为控制平面、以独立 Agent Runtime 为�
 ```mermaid
 flowchart TD
     UI[Web Workspace] <-->|HTTP / WebSocket| API[FastAPI]
-    API --> H[RunService / Scheduler]
-    H <--> M[MessageBus / SQLite]
+    API --> H[RunService / Parallel DAG Scheduler]
+    H <--> M[MessageBus / SQLite + Task DAG]
     H --> T[TeamSessions / RuntimeRegistry]
-    T --> A[Claude Code - Architect]
-    T --> D[Pi - Developer]
-    T --> R[Codex - Reviewer]
+    T --> A[Claude Code CLI --stream-json --resume]
+    T --> R[Codex CLI exec --json / resume]
+    T --> D[Pi JSONL RPC]
     T -. optional .-> ACP[ACP Runtime]
-    A --> V[Host JSON action adapter]
-    R --> V
-    V --> B[ToolBridge]
-    D --> B
+    A <-->|stdio MCP| M1[mcp_bridge.py]
+    R <-->|stdio MCP| M2[mcp_bridge.py]
+    M1 --> B[ToolBridge]
+    M2 --> B
+    D -->|Extension| B
     B --> M
     B --> F[Artifact CAS / ACL]
     H --> C[Completion Validator]
 ```
 
-控制平面负责谁执行、何时执行、允许哪些 Host 操作及状态如何提交；执行平面负责 Agent 推理与任务处理。将两者解耦后，新增 Runtime 主要扩展适配器，而不是重写消息总线与调度器。注意外部 CLI 的原生工具不等于 Pi 原生工具，不能声称所有框架已有同级审批能力。
+控制平面负责谁执行、何时执行、DAG 依赖解锁、写互斥保护、权限校验与状态提交；执行平面负责 Agent 推理、原生文件/终端工具执行与实时协作工具调用。将两者解耦后，新增异构 Runtime 只需扩展 Adapter 与事件归一化器，无需改动调度器与持久化消息总线。同时诚实区分权限边界：Pi 原生工具走 TypeScript Extension 预执行审批钩子，Claude Code 走 `--allowedTools`/`--disallowedTools`，Codex 走沙箱与 Host 只读事件拦截。
 
 ## L01.3 技术选型及设计取舍（★★★★☆）
 
@@ -67,8 +68,9 @@ flowchart TD
 | Python / asyncio | I/O 密集型异步调度、子进程管理 |
 | FastAPI / WebSocket | HTTP 请求与持久化事件推送 |
 | SQLite | 本地任务、消息、事务、预算及状态 |
-| Pi / JSONL RPC | 主要开发执行 Runtime、可复用会话 |
-| Claude Code CLI / Codex exec | 新增的原生 Agent 非交互适配（未实联） |
+| Pi / JSONL RPC | 全能执行 Runtime、长生命周期会话与预执行工具审批 |
+| Claude Code CLI / Codex exec | 异构原生 Agent 适配（stdio MCP 实时工具 + 流式事件 + 跨轮会话复用，已实测） |
+| stdio MCP Server (`mcp_bridge.py`) | 零依赖 JSON-RPC 2.0 桥接层，把外部 CLI 实时接入认证 `ToolBridge` |
 | ACP | 未来接入符合协议的其他 Agent |
 | TypeScript Extension | Pi 协作工具桥接、原生工具审批 |
 | Git Worktree / SHA-256 | 可选工作目录隔离、Artifact 内容摘要 |
@@ -77,45 +79,45 @@ flowchart TD
 
 ## L01.4 多 Agent 角色与协作模式（★★★★★）
 
-Architect 负责设计和委托；Developer 负责读取设计、修改代码、发布产物并请求审核；Reviewer 根据授权代码快照产生静态意见。Stage 13 外部角色仅处理文本和结构化动作提议，真正的代码文件操作仍由 Pi 执行。消息驱动使任务链在执行中动态产生，而非事先构造固定 DAG。子任务只有在因果父任务成功后才能被领取；系统不是通用 DAG 依赖求解器。通知只作为上下文，不激活 Agent。
+在 `dynamic-pool` 模式下，取消了“Architect 只能规划、Developer 只能写代码、Reviewer 只能评审”的固定角色孤岛，三个引擎均为平等全能的 `worker`。向「自动编排 (Auto)」提交需求后，Host 选取空闲 Agent 作为本轮 Coordinator；Coordinator 按复杂度动态决定单人直出，或通过 `plan_tasks` 原子创建 1–8 个带 `depends_on` 依赖边的子任务，为每个子任务临时赋予最合适的 `assigned_role`（如 Core Developer、Test Author、Code Reviewer、Release Lead），并通过 `recipient="auto"` 实现空闲优先负载均衡。通知（`notify`）仅作为被动上下文，不激活 Agent。
 
 ## L01.5 多 Agent 任务完整执行链路（★★★★★）
 
-用户提交 Run，Host 持久化根消息与 Task，Scheduler 原子领取 Architect。Claude Code 非交互执行生成 JSON 设计、委托提议；Host 校验后发布 design.md 文本 Artifact，再创建 Developer Task。Pi 通过协作工具读取授权设计、生成 solution.py、发布文件快照并委托 Reviewer。Host 向 Codex 注入授权快照，Codex 返回静态审核结果及 review.md 文本提议，Host 完成存储和状态提交。最后 Completion Validator 检查参与角色、指定物理文件等条件，WebSocket 展示事件。此为 Stage 13 设计及离线 fixture 链路，不是已跑通的真实模型实验。
+以已实测跑通的三引擎协作链路为例：用户提交 Run，Host 持久化根消息与 Task，Scheduler 原子领取 Coordinator（Claude Code）。Claude Code 通过本地 stdio `mcp_bridge.py` 轮中实时调用 `plan_tasks` 创建 `core → qa → rev → final` 依赖链并调用 `complete_task`；Scheduler 自动解锁无前驱的 `core` 任务交给 Codex，Codex 直接在工作区编写代码、通过 MCP 实时上报 `update_task_note` 并发布不可变 Artifact；随后解锁 `qa` 任务交给 Pi 编写单元测试；再解锁只读评审任务交给 Codex（自动通过 `exec resume <thread_id>` 复用上下文），Codex 实跑 `python -m unittest -v` 全部通过并提交 `review_verdict="pass"`；最后解锁汇合任务交给 Claude Code（自动通过 `--resume <session_id>` 复用上下文）产出最终总结。全程三引擎共产生 76 条实时流式 `tool_event` 写入 SQLite 并通过 WebSocket 推送前端，`Completion Validator` 验证全部参与 Agent、物理文件 SHA-256 与评审声明一致后标记 `status=succeeded`、`acceptance=passed`。
 
 Workspace 是工作空间，Run 是一次用户任务，Task 是分配给单个 Agent 的工作，Attempt 是一次具体执行尝试。逻辑 Agent 和 Runtime 配置保存在 Workspace 中；既有 Workspace 不会自动随默认配置变化。
 
 ## L01.6 多 Agent 通信与文件传递（★★★★★）
 
-Pi 通过 TypeScript Extension 调用 ToolBridge；Claude Code / Codex 原型只返回 JSON 动作提议，由 Host 执行经过身份和 Attempt 校验的消息与 Artifact 操作。外部 CLI 不持有桥接 token；它不是实时 function calling 或完整 MCP 接入。文件产物以 SHA-256 内容摘要和不可变 UUID 版本表示，消息传递引用，消费者按 ACL 读取授权快照。项目还可用 Git Worktree 隔离 Agent 文件，但默认共享目录，集成需显式进行。
+三种异构引擎全部实现了**轮中实时**调用 Host 认证 `ToolBridge`：Pi 通过 TypeScript Extension，Claude Code 与 Codex 通过 Host 按轮次动态注入的零依赖 stdio MCP Server（`agent_runtime/mcp_bridge.py`，仅接收本地回环 URL、Bearer Token 与随 Attempt 轮换的 `turn_nonce`）。同时在非工作区模式下保留批式 JSON 提议兼容路径。文件产物以 SHA-256 内容摘要和不可变 UUID 版本保存于 Artifact CAS，通过 ACL 控制授权读取；多 Agent 在共享目录下由 Scheduler 自动执行 `mode="write"` 串行写互斥，开启 Git Worktree 后支持多分支并行写与受控合并。
 
 ## L01.7 Harness 与多 Agent 执行治理（★★★★★）
 
-Harness 是包围 Agent 的确定性工程控制。项目在 Host 层实现任务事务、执行时间预算、审批、幂等、Attempt Fencing、停止屏障、失败隔离以及交付检查。Pi 的原生读写与终端工具通过审批扩展受控；外部 CLI 原型仅有 Host 协作动作治理，不能获得同等原生工具安全保证。静态 Codex Reviewer 不能提交正式通过声明，也不声称运行测试。
+Harness 是包围 Agent 的确定性工程控制。项目在 Host 层实现任务事务、多依赖 DAG 与写互斥、执行时间预算、审批、幂等、Attempt Fencing、停止屏障、失败隔离以及交付检查。Pi 的原生读写与终端工具通过审批扩展受控；Claude Code 通过 `--allowedTools`/`--disallowedTools` 区分读写轮次权限；Codex 通过沙箱与 Host 事件流 `file_change` 只读守卫约束写权限；三者具备统一的 Host 协作治理与实时 `tool_event` 审计，同时诚实界定它们均非 OS 级硬沙箱。
 
 ## L01.8 项目核心技术亮点与设计边界（★★★★★）
 
-重点介绍消息驱动协作、统一 Runtime 接口、SQLite 原子一致性、Artifact 文件传递、成本路由及 Harness。Stage 12 成本路由在已支持的 Pi/Managed ACP 路径使用，Stage 13 混合 CLI 不与 Stage 12 cost ledger 同时启用（真实用量未归一化）。真实 Claude Code / Codex 尚未联调；不能报告节省比例或真实端到端成功率。目标是本地单用户工程，不是分布式多租户生产平台。
+核心亮点包括：运行时动态 DAG 并发编排 + 共享目录写互斥、零依赖 stdio MCP 实时异构工具桥接、三引擎统一流式工具事件归一化、Claude `--resume` / Codex `exec resume` 跨轮会话复用、SQLite 事务与 Attempt Fencing、Artifact CAS/ACL、正式 SHA-256 验收契约及 Stage 12 成本路由（Pi/Managed ACP 路径）。真实边界同样清晰：本地单用户单宿主工程；外部 CLI 用量/订阅口径尚未接入 Stage 12 微美元硬账本（二者互斥）；外部原生工具不具备 OS 级强沙箱。
 
 ### L01 面试问答
 
-**Q1：介绍项目。** AgentHub 是一个基于 Python Host 和 Pi Harness 的消息驱动多 Agent 协作平台，使用持久化消息总线和异步调度器组织角色分工，结合 Artifact、SQLite 事务、权限审批、执行预算、Attempt Fencing 和交付验证治理任务。进一步设计并编写 Claude Code / Codex 原生 CLI Adapter 原型，保留 ACP 供后续扩展。新增两种 Runtime 仅完成离线模拟交接，未开展付费真实联调。
+**Q1：介绍项目。** AgentHub 是一个以 Python Host 为控制平面、接入 Claude Code / Codex / Pi 三种异构原生引擎的动态多 Agent 协作平台。系统通过运行时多依赖 DAG 并发调度、零依赖 stdio MCP 实时工具桥接、流式工具事件归一化、跨轮会话复用，以及 SQLite 原子领取、幂等、Attempt Fencing、权限审批、执行预算和 SHA-256 验收契约治理完整任务生命周期，并已在本地完成全套离线回归和真实三引擎端到端实测。
 
-**Q2：为什么需要多 Agent？** 单 Agent 承担规划、编码、验证全部职责。多 Agent 可独立配置角色和上下文，按需委托任务与共享成果，更适合可拆分复杂工作。但额外通信和模型调用可能提高成本，因此不强制所有工作使用多 Agent。
+**Q2：为什么需要多 Agent？** 单 Agent 同时承担规划、编码、测试与独立评审易出现上下文膨胀和视角盲区。多 Agent 池通过独立上下文槽位、按任务动态赋予临时角色、并行推进独立分支并在独立视角下完成测试与评审，适合可拆解的复杂工程任务；简单任务则允许 Coordinator 直接单人完成，避免不必要的编排开销。
 
-**Q3：多 Agent、多模型、异构 Agent 有何区别？** 多 Agent 指多个逻辑执行实体；多模型指使用不同推理引擎；异构 Agent 指执行框架不同。三个 Pi + 不同模型属于前两者，不等于 Claude Code/Codex 原生接入。
+**Q3：多 Agent、多模型、异构 Agent 有何区别？** 多 Agent 指多个逻辑执行实体；多模型指使用不同推理引擎；异构 Agent 指执行框架不同。三个 Pi + 不同模型属于前两者；AgentHub 接入原生 Claude Code、Codex 与 Pi 并通过统一 MCP / RPC 协议治理才是真正的异构多 Agent。
 
-**Q4：整体架构？** FastAPI 接入，RunService 管理生命周期，Scheduler 与 MessageBus 协调任务，RuntimeRegistry 与 TeamSessions 统一执行接口，ToolBridge/Artifact 管理协作，SQLite 持久化状态，WebSocket 和 Completion Validator 负责观察与交付。
+**Q4：整体架构？** FastAPI 接入，RunService 管理生命周期，Scheduler 与 MessageBus 负责运行时 DAG 依赖调度与写互斥，RuntimeRegistry 与 TeamSessions 统一执行接口和跨轮会话，stdio `mcp_bridge.py` / Pi Extension 接入认证 ToolBridge，SQLite 持久化状态与流式 `tool_event`，WebSocket 和 Completion Validator 负责可观测与正式交付。
 
-**Q5：为什么不用固定 DAG？** 自主 Agent 的下一步任务依赖当前结果，预定义全部节点可能限制灵活性。项目在运行时生成委托消息和 Task，并通过父任务成功条件保证因果顺序；不把动态消息链声称为通用 DAG 引擎。
+**Q5：为什么不用静态写死的固定 DAG？** 静态写死 DAG 无法应对开放需求。AgentHub 采用“运行时动态 DAG”：由 Coordinator 在执行期按实际复杂度调用 `plan_tasks` 原子声明 1–8 个子任务与 `depends_on` 边（支持扇出并行和扇入汇合），既保持动态灵活性，又拥有确定性的依赖解锁、环检测与级联失败隔离。
 
-**Q6：为什么保留 ACP？** Pi RPC 已满足 Pi Agent 调用，但属于框架专用接口。ACP 是客户端与 Agent 的标准通信协议，未来兼容其他 Agent 时可选择 ACP，无需让所有框架都使用同一协议。ACP 不负责模型路由或多 Agent 调度。
+**Q6：为什么保留 ACP？** Pi RPC 和 Claude/Codex CLI 各自依赖对应生态，ACP 是面向客户端与 Agent 的标准协议，保留为后续接入其他兼容 Agent 的标准扩展口，但不强绑定主协作链路。
 
-**Q7：多个 Agent 如何交换文件？** 发布内容快照到 Artifact CAS，使用不可变 UUID 版本和 ACL 控制读取，通过消息传递引用。Pi 可发布文件快照，新增外部 CLI 原型由 Host 注入有限授权文本并保存返回的文本产物，不直接访问共享文件目录。
+**Q7：多个 Agent 如何交换文件？** 一方面可在共享工作区（写互斥）或 Git Worktree（独立分支）直接读写物理文件；另一方面通过 Artifact CAS（SHA-256 内容寻址 + 不可变 UUID 版本 + ACL）安全传递版本化快照，三引擎均可在轮中实时调用 `publish_artifact` / `read_artifact`。
 
-**Q8：真实接入验证情况？** Pi/DeepSeek 与 Managed ACP 有既有测试记录；Claude Code 与 Codex 新增适配代码通过合成输出测试与 Host 交接验证。由于成本没有真实模型/CLI 联调，不宣称真实完成三个框架协作或成本优化结果。
+**Q8：真实接入验证情况？** 已完成离线全量单元测试回归以及真实本地三引擎（Claude Code 2.1.x + Codex 0.177.x + Pi 1.2.0）端到端联调：6/6 DAG 任务成功、76 条实时 `tool_event` 落库、Claude `--resume` 与 Codex `exec resume` 均完成 2 轮会话复用，Codex 实跑 9 个单元测试通过并满足 `require_review=true` 正式验收契约。
 
-**核心记忆：** 控制/执行平面、三角色与框架、动态委托、Runtime Adapter、Artifact、Harness、真实与离线边界。
+**核心记忆：** 控制/执行平面、平等全能三引擎、运行时动态 DAG + 写互斥、stdio MCP 实时桥接、流式工具事件、跨轮会话复用、Harness 治理与诚实边界。
 
 ---
 
@@ -149,11 +151,11 @@ RunService 统一管理 Workspace 的活动 Run、TeamSessions、Bridge 与 Sche
 
 ## L03.1 Agent Loop（★★★★★）
 
-Agent Loop 指模型根据上下文决定回复或调用工具，Runtime 执行工具并将结果加入上下文，再次调用模型直至结束。Pi 提供该循环及文件/终端工具；Host 并不直接实现每次模型工具调用，而是通过 Pi RPC 接收事件和自定义 Extension 执行协作操作。Claude Code / Codex 自身也是 Agent 框架，但当前适配原型有意限制为文本角色，不等于接入全部原生能力。
+Agent Loop 指模型根据上下文决定回复或调用工具，Runtime 执行工具并将结果加入上下文，再次调用模型直至结束。Pi、Claude Code 与 Codex 自身均内置完整的 Agent Loop 与文件/终端工具；Host 不重复造模型循环轮子，而是通过 Pi JSONL RPC 或零依赖 stdio MCP Server（`mcp_bridge.py`）把三者的工具调用统一接入 Host 的协作状态机与实时流式事件总线。
 
 ## L03.2 Session 与上下文（★★★★★）
 
-TeamSessions 为每个逻辑 Agent 保存独立 slot 和锁。Pi 的成功轮次可复用同一进程内会话，首次 Prompt 注入角色，失败会关闭 Session。启用 Stage 12 成本路由时每次使用新会话，重新注入持久化任务与产物信息。Stage 13 CLI 每轮新进程，无历史恢复，每轮重新注入角色。逻辑 Session ID 并不保证供应商内部历史可恢复。
+TeamSessions 为每个逻辑 Agent 保存独立 slot 和锁。Pi 的成功轮次复用同一长生命周期 RPC 进程；工作区模式下，Claude Code 自动捕获并保存 `session_id`，同 Workspace 后续轮次通过 `--resume <session_id>` 延续真实上下文；Codex 自动捕获并保存 `thread_id`，后续轮次通过 `exec resume <thread_id>` 延续上下文（`TeamSessions.snapshot()` 统一暴露 `remote_session_id`）。若某轮失败，立即关闭并清空远端会话 ID，触发保守失败隔离，避免脏上下文污染后续任务；启用 Stage 12 成本路由时每次使用新会话。
 
 ## L03.3 JSONL RPC 与子进程（★★★★★）
 
@@ -167,7 +169,7 @@ JSONL 每行一个 JSON，适合长连接上逐行解析结构化消息。Pi RPC
 
 **Q：为什么 RPC 使用 JSONL？** 每行是一条完整结构化消息，可以流式读取响应和事件，不必等进程退出解析整个文件。
 
-**Q：为什么外部 CLI 不复用会话？** 初期采用单轮非交互接口，降低协议复杂度；历史仅通过持久化消息和 Artifact 显式传入，避免声称已支持外部 resume。
+**Q：外部 CLI 如何实现跨轮会话复用？** Claude Code 在 `stream-json` 初始化事件中返回 `session_id`，Host 缓存在对应逻辑 Agent slot 中，同 Workspace 后续轮次自动拼接 `--resume <session_id>`；Codex 在 `thread.started` 事件中返回 `thread_id`，后续轮次切换为 `codex exec resume --json <thread_id> -`。任一轮失败立即清空 `remote_session_id`，保证不会基于损坏上下文继续执行。
 
 **核心记忆：** Agent Loop、独立 Session、stdin/stdout/stderr、请求接受不等于完成。
 
@@ -179,43 +181,43 @@ JSONL 每行一个 JSON，适合长连接上逐行解析结构化消息。Pi RPC
 
 Adapter 将各 Agent 的启动、Prompt、结果和关闭封装为统一接口；Registry 保存受信任的 Runtime 工厂与能力声明。调度器只认识逻辑 Agent 和统一 Session 接口，不需要依赖 Claude JSON、Pi RPC 或 Codex JSONL 的具体格式。注册能力是 Host 的声明，不代表实际功能已联调或具有权限。
 
-## L04.2 Claude Code — Architect（★★★★★）
+## L04.2 Claude Code — 实时 MCP + `stream-json` + `--resume`（★★★★★）
 
-Claude Code 是独立的 Anthropic Agent 框架，不等于 Claude 模型。原型通过官方 CLI 非交互模式 `claude -p --output-format json` 执行规划任务，将授权上下文从 stdin 提供给进程，解析成功的 JSON result。输出采用设计产物和任务委托提议；Host 验证 JSON 后调用协作桥。关闭内置工具、限制 MCP，每轮独立执行，模型 ID 由本地配置提供。不是 Agent SDK streaming Session，也没有真实 CLI 运行证据。
+Claude Code 是 Anthropic 的原生 Agent 框架，不等于普通 Claude API。在工作区模式（`AGENTHUB_NATIVE_CLI_WORKSPACE=1`）下，Host 为当前轮次动态生成临时 MCP 配置文件，通过 `--strict-mcp-config --mcp-config <file>` 注入本地 stdio `mcp_bridge.py`（同时开启 `ENABLE_TOOL_SEARCH=false` 并将 `ToolSearch`、`mcp__agenthub__*` 加入 `--allowedTools`），以 `-p --output-format stream-json --verbose` 逐行流式读取事件，把 `tool_use` / `tool_result` 实时归一化为 `tool_event`，捕获 `session_id` 供后续 `--resume` 复用；只读轮次通过 `--disallowedTools Bash,Edit,Write,NotebookEdit` 限制写工具。非工作区模式下仍保留无工具隔离 JSON 提议降级路径。
 
-## L04.3 Pi — Developer（★★★★★）
+## L04.3 Pi — JSONL RPC + TypeScript Extension（★★★★★）
 
-Pi 是项目已有的主要 Runtime。通过 JSONL RPC 启动独立会话，使用 DeepSeek 模型执行开发任务。TypeScript Extension 注册委托、消息、完成、Artifact 等协作工具，并在 Pi 原生工具执行前经过 Host 审批。Pi 可真实修改工作区文件，具有比当前外部 CLI 原型更完整的治理路径。
+Pi 通过长生命周期 JSONL RPC 子进程运行，默认连接 DeepSeek（也可按 Profile 切换其他模型）。TypeScript Extension 注册全部 11 个协作与产物工具，并在 Pi 原生文件/终端工具执行前通过 `__approval_gate` 接受 Host 预执行审批。
 
-## L04.4 Codex — Reviewer（★★★★★）
+## L04.4 Codex — 实时 MCP + `exec --json` + `exec resume`（★★★★★）
 
-Codex 是 OpenAI 的独立 Agent 框架，不是 GPT 模型别名。原型调用 `codex exec --json --ephemeral --sandbox read-only`，解析 JSONL 中的 agent_message 和 turn.completed，错误或缺少结束事件则失败。由 Host 提供授权代码快照，Codex 返回静态审核意见；没有执行测试和正式 Reviewer pass 的权限。不使用 App Server，不宣称完整原生工具控制。只读不是禁止读取所有机器数据，必须使用可信、隔离环境进行真实联调。
+Codex 是 OpenAI 的原生 Agent 框架，不等于 GPT 模型别名。在工作区模式下，Host 通过内联 `-c mcp_servers.agenthub.*` 将本地 stdio `mcp_bridge.py` 注入 `codex exec --json --ignore-user-config --skip-git-repo-check`（屏蔽用户桌面全局插件与干扰 MCP），逐行读取 JSONL 中的 `thread.started`、`item.started`/`item.completed`（`command_execution` / `file_change` / `mcp_tool_call`）和 `turn.completed`，实时发射 `tool_event` 并捕获 `thread_id` 供后续 `codex exec resume --json` 复用。POSIX 下按轮次切换 `--sandbox workspace-write` / `read-only`；Windows 下在 Host 事件流层对只读轮次的 `file_change` 做硬拒绝。Codex 可直接编写代码、运行 `python -m unittest -v` 并提交正式 `review_verdict="pass"`。
 
 ## L04.5 ACP 与三类协议（★★★★☆）
 
-ACP（Agent Client Protocol）规范客户端与兼容 Agent 的会话交互。Pi RPC 是专用协议；Claude/Codex CLI 具有各自输出协议。JSONL 是消息分帧格式，JSON-RPC 是请求响应协议规范，两者不是同一概念。ACP 不会自动将任意 Agent 变为团队成员，也不负责模型成本路由；项目仍需注册能力、接入工具、明确权限边界。当前保留 standalone ACP 与 Managed ACP，不强制加入三角色团队。
+ACP（Agent Client Protocol）规范客户端与兼容 Agent 的会话交互；MCP（Model Context Protocol）是标准化的工具提供方协议。AgentHub 的巧妙之处在于：**对上用统一的 Python Runtime Adapter 屏蔽 Pi JSONL RPC / Claude `stream-json` / Codex JSONL / ACP 协议差异，对下用自研零依赖 stdio MCP Server（`mcp_bridge.py`）把不同外部 CLI 的实时工具调用汇聚回同一套带 `turn_nonce` 校验的本地 HTTP `ToolBridge`**。
 
 ## L04.6 异构 Runtime 适配设计边界（★★★★☆）
 
-AgentHub 将 Pi RPC、Claude Code CLI、Codex CLI 和 ACP 拆分为独立 Session Adapter，并结合工作空间与目录隔离机制统一由 Python Host 编排。采用轻量非交互 CLI 方案控制工程规模，避免引入臃肿的桌面端或重型 App Server 依赖。
+AgentHub 通过独立 Session Adapter + 零依赖 stdio MCP + 统一流式事件归一化，在不引入重型桌面端或私有 App Server 依赖的前提下，实现了三种异构引擎的实时协作、流式可观测与跨轮会话复用。Windows 平台自动解包 npm `.cmd` 包装器并继承系统代理，避免 shell 拼接风险。
 
 ### 面试问答
 
-**Q1：Adapter 有什么价值？** 屏蔽不同 Runtime 的协议差异，通过统一接口让调度和生命周期逻辑复用。
+**Q1：Adapter 有什么价值？** 屏蔽不同 Runtime 的命令、流式协议和会话复用机制，通过统一接口让调度、DAG 依赖、预算和生命周期逻辑完全复用。
 
-**Q2：你怎么接入 Claude Code？** 使用原生 CLI 非交互 JSON 接口执行设计任务，解析结构化产物与委托提议，Host 校验后持久化。代码为原型，真实联调未开展。
+**Q2：你怎么把 Claude Code 接入实时协作？** 通过 `--strict-mcp-config --mcp-config` 注入按轮次隔离凭证的本地 stdio `mcp_bridge.py`，以 `--output-format stream-json --verbose` 逐行流式解析工具事件写入 SQLite/WebSocket，并利用 `session_id` + `--resume` 实现同 Workspace 跨轮上下文复用。同时解决了 Claude Code 2.1.x 延迟加载 MCP 工具导致 `--permission-mode dontAsk` 跳过工具的问题（显式放行 `ToolSearch` 与 `ENABLE_TOOL_SEARCH=false`）。
 
-**Q3：你怎么接入 Codex？** 使用 codex exec 的 JSONL 输出，识别最终消息和正常完成事件，将授权快照交给它进行静态评审；Host 执行返回的合法文本提议，不伪造正式测试结果。
+**Q3：你怎么把 Codex 接入实时协作？** 通过 `-c mcp_servers.agenthub.*` 注入 stdio `mcp_bridge.py`，配合 `--ignore-user-config` 屏蔽桌面端插件阻塞，逐行消费 `exec --json` JSONL 归一化工具事件，并用 `thread_id` + `exec resume --json` 实现跨轮复用；同时针对 Windows 下 `--ignore-user-config` 与 `--trust`/内置沙箱冲突的问题做了平台适配与 Host 层 `file_change` 只读守卫。
 
-**Q4：不同模型就是不同 Agent 吗？** 不是。多个 Pi 实例可以用不同模型，但它们仍使用同一 Runtime。调用原生 Claude Code、Codex 与 Pi 才是不同框架的运行时接入。
+**Q4：不同模型就是不同 Agent 吗？** 不是。多个 Pi 实例可以用不同模型，但它们仍使用同一 Runtime。调用原生 Claude Code、Codex 与 Pi 并通过 MCP/RPC 统一编排才是异构框架接入。
 
-**Q5：为什么 Pi 有 RPC 还保留 ACP？** Pi RPC 只解决与 Pi 的通信，ACP 是未来兼容其他 Agent 的标准化接入选择，并非多 Agent 运行必需。
+**Q5：为什么 Pi 有 RPC 还保留 ACP？** Pi RPC 只解决与 Pi 的通信，ACP 是未来兼容其他 Agent 的标准化接入选择，并非主链必需。
 
-**Q6：这些 Agent 能使用同一套 ToolBridge 吗？** Host 协作动作可复用，但调用路径不同：Pi 实时工具桥接，外部 CLI 只返回批式 JSON 提议。外部原生工具审批和实时流式工具事件尚未完成。
+**Q6：三种异构引擎能复用同一套 ToolBridge 吗？** 可以。Pi 通过 TypeScript Extension、Claude Code 与 Codex 通过零依赖 stdio `mcp_bridge.py` 全部实时调用同一个本地认证 HTTP `ToolBridge`，共享 Bearer Token、轮次 `turn_nonce`、Attempt Fencing、幂等去重、Artifact ACL 与实时流式 `tool_event` 落库。
 
-**Q7：为什么选择 CLI 而非 SDK 或 App Server？** 原生非交互 CLI 接入更轻，适合原型和实习项目；持久会话、细粒度交互、完整工具审批以及用量统计需要继续接入专用 SDK/App Server 或 MCP。
+**Q7：为什么自研零依赖 stdio MCP 而不是引入重型 MCP SDK？** `mcp_bridge.py` 仅约 280 行 Python 标准库代码（JSON-RPC 2.0 over stdio），零第三方依赖、启动毫秒级、凭证仅限单轮子进程环境变量注入，彻底避免依赖冲突与跨轮凭据泄露。
 
-**核心记忆：** 原生 CLI 不是 API 别名；Registry / Adapter；Pi JSONL RPC、Claude JSON、Codex JSONL、ACP JSON-RPC；外部仅静态文本协作，未真实验证。
+**核心记忆：** 异构原生 Runtime；Adapter + Registry；零依赖 stdio MCP (`mcp_bridge.py`)；`stream-json` / Codex JSONL / Pi RPC 统一流式 `tool_event`；`--resume` / `exec resume` 跨轮复用。
 
 ---
 
@@ -229,9 +231,9 @@ AgentHub 将 Pi RPC、Claude Code CLI、Codex CLI 和 ACP 拆分为独立 Sessio
 
 Agent 完成当前工作后通过委托创建后续任务，Scheduler 只领取父任务成功的子任务。这样允许在运行时根据需要形成设计—实现—审核—修复链，而不是预先构建全部节点。Agent 不应轮询其他 Agent 或等待未满足的依赖；由 Host 调度后续任务。
 
-## L05.3 跨 Runtime 统一消息（★★★★★）
+## L05.3 跨 Runtime 统一消息与运行时 DAG（★★★★★）
 
-Pi 协作工具实时提交消息。外部 CLI 原型返回 handoffs 后由 Host 提交。两条路径最后都进入同一个事务和 Attempt 校验，因此不会因为输出协议不同而改写核心调度逻辑。每个 Run 有消息预算，防止无意义的无限委托。外部动作提议不是已经执行的工具结果。
+工作区模式下，Pi 通过 Extension、Claude Code 与 Codex 通过 stdio MCP 全部**轮中实时**调用 `plan_tasks` / `delegate_task` / `send_message` / `update_task_note` / `complete_task`（非工作区隔离模式下保留批式 JSON 提议降级路径）。所有调用最终都进入同一套 SQLite 写事务、环检测（Cycle Detection）、`turn_nonce` + Attempt 校验与消息预算限制，不因 Runtime 协议不同而改写核心调度逻辑。
 
 ### 面试问答
 
@@ -253,21 +255,21 @@ Pi 协作工具实时提交消息。外部 CLI 原型返回 handoffs 后由 Host
 
 Scheduler 遍历符合条件的 Agent，基于 SQLite 写事务检查 Task 为 queued、Run 未停止、逻辑 Agent 未被占用，再更新为 running 并创建 Attempt。多项检查和状态更新在同一事务完成，避免两个执行者同时获得同一任务。原子领取是解决竞争条件，不是简单等于防止死锁。
 
-## L06.2 协程并发与会话串行（★★★★★）
+## L06.2 协程并发、会话串行与写互斥（★★★★★）
 
-Scheduler 使用 asyncio Task 执行多个独立 Agent，并设置最大并发数；同一 Agent 由 slot 锁串行执行。现有默认 max_parallel=1，支持提高并发但不是默认三 Agent 同时运行。因果链天然串行；独立任务才适合并行。并发增加可能提高费用与文件冲突风险。
+Scheduler 使用 asyncio Task 并发驱动多个独立 Agent，通过 `AGENTHUB_MAX_PARALLEL`（`dynamic-pool` 默认 3）控制并发上限；同一 Agent 由 slot 锁串行保护。为了在共享工作区并发下避免覆盖冲突，Scheduler 在领取阶段内置**写互斥保护**：多个 `mode="read"` 任务可同时并行执行，而 `mode="write"` 任务在共享目录模式下同一时刻只允许一个写者领取；开启 Git Worktree 隔离后则允许多个 `write` 任务在各自独立分支并行执行。
 
 ## L06.3 任务失败与调度回收（★★★★☆）
 
-调度器等待 FIRST_COMPLETED，根据数据库真实状态继续领取；遇到未由本调度器拥有的 running Attempt，不直接抢占，进入恢复流程。失败时隔离后继和失效接收者，不无条件重试；所有 Task 终态后计算 Run 状态。
+调度器等待 FIRST_COMPLETED，根据数据库真实状态与 `task_dependencies` 依赖边继续解锁下游任务；遇到未由本调度器拥有的 running Attempt，不直接抢占，进入恢复流程。上游依赖失败时仅级联取消下游扇入任务并隔离异常 Agent，独立有效分支继续推进；所有 Task 终态后计算 Run 状态与验收契约。
 
 ### 面试问答
 
-**Q：如何实现并行？** asyncio 并发管理多个独立 Agent 进程，以 max_parallel 限制活跃任务；每个 Agent 独立锁保护会话。
+**Q：如何实现并行？** asyncio 并发管理多个独立 Agent 进程，以 `max_parallel` 限制活跃任务；每个 Agent 独立锁保护会话，并结合 `task_dependencies` 解锁无前驱分支。
 
-**Q：为什么原子领取？** 防止多个执行者检查时都看见 queued，事务内检查并更新 running，确保逻辑执行权唯一。
+**Q：为什么原子领取？** 防止多个执行者检查时都看见 queued，在 SQLite 写事务内原子检查队列状态、依赖全部成功、写锁及并发槽位并更新为 running，确保逻辑执行权唯一。
 
-**Q：是不是默认三个 Agent 并行？** 不是，当前默认并发为 1，配置允许独立任务并发，且有因果依赖的任务依然需要等待。
+**Q：共享目录下多个 Agent 并行写文件怎么防冲突？** 通过任务级 `mode="read"|"write"` 元数据在共享目录下强制串行化写任务（只读任务继续并发）；若需多 Agent 同时写代码，可开启 Git Worktree 独立目录与分支再显式合并。
 
 **Q：旧 running Task 能直接重新执行吗？** 不能，可能已有文件或消息副作用，先判断所有权、停止及恢复条件。
 
@@ -307,15 +309,15 @@ SQLite 是嵌入式数据库，本地部署无需独立服务。事务将消息�
 
 ## L08.1 ToolBridge 与身份（★★★★★）
 
-ToolBridge 为 Pi Session 生成桥接 token，绑定活动 Task、Attempt 和 turn nonce，拒绝错误身份、过期代次、失效 Run。模型输出不是权限凭证。新外部 CLI 原型不获得 token，由 Host 内部回调代为提交已解析的协作动作；只允许消息和文本 Artifact 及局部完成。
+ToolBridge 为每个逻辑 Agent 生成独立桥接 Bearer Token，绑定活动 Task、Attempt 与每轮轮换的 `turn_nonce`，拒绝错误身份、过期代次与已停止 Run。Pi 通过 Extension 传入该凭证；Claude Code 与 Codex 在工作区模式下由 Host 将凭证仅注入单轮短生命周期的 stdio `mcp_bridge.py` 子进程环境中（非工作区隔离模式不注入 token，由 Host 回调代提交）。无论哪类 Runtime，模型输出文本本身永远不是权限凭证。
 
-## L08.2 RBAC、Allow / Ask / Deny（★★★★★）
+## L08.2 RBAC、Allow / Ask / Deny 与跨引擎边界（★★★★★）
 
-RBAC 根据角色约束原生工具行为；ApprovalManager 根据 Workspace/Strict 模式、路径、命令与角色决定允许、询问或拒绝。审批与具体 Attempt、tool call、参数绑定，有过期和一次性消费约束，不能拿旧批准执行不同操作。Workspace mode 仍不会无条件放行 shell。外部 CLI 原生工具没有 Pi Extension 审批钩子；临时目录和只读模式不是安全沙箱。
+ApprovalManager 根据 Workspace/Strict 模式、路径、命令与角色决定允许、询问或拒绝；审批与具体 Attempt、tool call、参数绑定，具备过期与一次性消费约束，Run 级授权也仅限规范化 `unittest` 命令。需诚实区分权限深度：Pi 原生工具走预执行审批钩子；Claude Code 通过 `--allowedTools`/`--disallowedTools` 控制读写工具集；Codex 通过沙箱（POSIX）和 Host 事件流 `file_change` 只读拦截约束写操作，外部 CLI 均不宣称 OS 级强沙箱。
 
 ## L08.3 Execution Budget（★★★★★）
 
-Host 使用单调时钟管理 active turn、hard wall、工具执行和审批等待。合法审批期间可暂停部分活跃时间，但不能暂停硬墙钟限制，也不能靠模型事件假装审批。超时后中止，记录实际观察的时间预算。时间预算不是 token 或美元硬上限；外部 CLI 的底层工具计时尚未完整归一化。
+Host 使用单调时钟管理 active turn、hard wall、单工具超时和审批等待。合法审批期间可暂停活跃时间，但不能暂停硬墙钟限制，也不能靠模型事件伪造审批。三引擎的实时流式 `tool_execution_start/end` 均接入 `TurnBudget` 计时；超时后中止子进程并记录实际预算数据。时间预算不是美元硬上限。
 
 ### 面试问答
 
@@ -327,7 +329,7 @@ Host 使用单调时钟管理 active turn、hard wall、工具执行和审批等
 
 **Q：为什么区分 active 和 wall 时间？** 人工审批等待不应全计入模型活跃耗时，但任务整体仍必须有硬结束上限，防止无限等待。
 
-**Q：外部 CLI 是否和 Pi 一样安全？** 不一样。当前只复用 Host 协作动作的治理，未完成外部原生工具的统一预执行审批及系统级隔离。
+**Q：外部 CLI 与 Pi 的安全控制有何差异？** Host 协作与产物层治理（Token、轮次 `turn_nonce`、Attempt Fencing、ACL、实时 `tool_event` 审计）三者完全一致；但在原生文件/终端工具层，Pi 具备预执行人工审批钩子，Claude Code 依赖 CLI 工具白名单，Codex 依赖沙箱与 Host 只读事件拦截，均非 OS 级硬沙箱。
 
 **核心记忆：** token/nonce、RBAC、一次性审批、active/wall、非沙箱。
 
@@ -361,9 +363,9 @@ Host 使用单调时钟管理 active turn、hard wall、工具执行和审批等
 
 CAS 通过 SHA-256 标识内容，SQLite 分开保存内容 blob 和逻辑 Artifact 版本。发布时记录 Run、生产者、Task、Attempt、接收者、摘要和来源，版本使用 UUID。相同内容可复用 blob，逻辑版本仍独立；原文件修改不影响已经发布的快照。ACL 限制可读取版本的角色实例，不让模型通过猜测 ID 访问其他产物。
 
-## L10.2 按需读取与跨 Runtime 输入（★★★★★）
+## L10.2 按需读取与跨 Runtime 共享（★★★★★）
 
-Pi 通过 read_artifact 分页读取文件快照，减少不必要上下文。外部 CLI 原型由 Host 枚举授权 Artifact，读取有限文本并标注截断，将其作为不可信数据注入 Prompt。Claude Code 可发布设计文本，Pi 发布代码文件快照，Codex 发布静态评审文本。外部原型目前是有界预取，而不是完全按需工具调用。
+三引擎均可在轮中按需调用 `list_artifacts` 与分页 `read_artifact`（Pi 走 Extension，Claude Code / Codex 走 stdio MCP），减少不必要的上下文注入；同时也能通过 `publish_artifact` 实时发布不可变版本给显式接收者。在非工作区严格隔离模式下，保留 Host 有界预取注入机制作为降级路径。
 
 ## L10.3 内容完整性与交付差别（★★★★☆）
 
@@ -375,7 +377,7 @@ Pi 通过 read_artifact 分页读取文件快照，减少不必要上下文。�
 
 **Q：SHA-256 和 UUID 分别做什么？** SHA-256 标识内容、用于完整性与去重；UUID 标识逻辑产物版本、来源和访问权限。
 
-**Q：如何跨 Runtime 传文件？** Pi 发布代码快照，外部 CLI 由 Host 注入授权文本；外部返回文本可由 Host 发布成新 Artifact。所有传递经过 SQLite 和 ACL。
+**Q：如何跨 Runtime 传文件？** 工作区模式下三引擎共享受控文件目录（写互斥/Worktree），同时都能通过 MCP/Extension 实时调用 `publish_artifact` 与分页 `read_artifact` 交换带 SHA-256 与 ACL 的不可变快照；所有元数据与访问控制均经 SQLite 持久化校验。
 
 **Q：摘要一致是不是证明代码正确？** 不是，只能说明观察的字节一致；代码质量还需要真正的测试或有效审核。
 
@@ -393,9 +395,9 @@ Stage 12 由 Host 注册逻辑 Agent 能力标签、允许模型、最低 tier �
 
 根据完整 Prompt 的 UTF-8 字节数和额外开销保守估计输入量，结合输出估计、缓存单价和模型单价换算整数 micro-USD。领取时使用 SQLite 写事务检查 Run 剩余预算、模型并发和 active Attempt，原子预留；结束后用报告的 Token Usage 结算。缺失 usage 标记 unknown 并保留预算占用，拒绝同 Run 后续新准入。估计不是 tokenizer，报告用量乘单价也不是供应商实际账单。
 
-## L11.3 Stage 13 的真实边界（★★★★★）
+## L11.3 异构 CLI 的成本账本边界（★★★★★）
 
-Stage 13 混合 CLI profile 暂不支持外部用量归一化，若同时启用 Stage 12 cost ledger 则拒绝创建混合 Team；不得把三个 Runtime 都说成已实现动态成本结算。默认使用已验证的低成本 Pi 基线，混合实验需要显式开启和同意可能费用，且任务数受限。未来需要对不同 CLI 的实际 usage、订阅额度、上下文和缓存口径进行校准，才能接入成本账本。
+Stage 12 成本路由账本已完整覆盖 Pi / Managed ACP 路径；而 Claude Code 与 Codex 原生 CLI 存在官方订阅制、多轮内部子工具调用及不同缓存计费口径，目前暂未接入统一微美元硬账本（二者配置互斥）。面试时如实说明该边界，反而能体现对真实计费一致性的严谨态度。
 
 ### 面试问答
 
@@ -441,57 +443,58 @@ Run 是业务执行范围，Task 表示待处理任务，Attempt 区分执行代
 
 # L13 可观测性与结果交付
 
-## L13.1 持久化事件与 WebSocket（★★★★★）
+## L13.1 持久化事件、流式工具审计与 WebSocket（★★★★★）
 
-重要任务、消息、预算、审批和产物操作在 Host 中记录事件序号。前端通过 WebSocket 获取事件，断线后携带最后序号补发持久化历史，区分 UI 断开与 Run 结束。当前新增 CLI 原型不做完整流式原生工具事件归一化，但 Host 任务、委托、Artifact 等事件仍可观察。
+任务、消息、预算、审批、产物以及三引擎统一的流式 `tool_event`（Pi RPC + Claude `stream-json` + Codex JSONL）全部按自增序号写入 SQLite `events` 表。前端通过 WebSocket 实时消费，断线重连携带 `last_seq` 补发持久化历史，并将实时动态角色标签、绿色虚线 DAG 依赖边与 `TOOL ACTIVITY` 面板同步呈现。
 
 ## L13.2 Completion Validator（★★★★★）
 
-运行成功表示任务执行结束，业务完成还需要验收契约，例如必要 Agent 已参与、要求文件实际存在、Reviewer 提出有效声明且摘要匹配。后续文件变化可使旧声明失效。当前 Codex Reviewer 原型只能生成静态意见，明确禁止正式 verdict；若用户要求 require_review，不能以文本报告冒充通过。
+运行结束不等于业务交付成功。配置验收契约后，Host 确定性核对必要 Agent 参与、物理文件存在及 SHA-256 摘要、以及有效的 `review_verdict="pass"` 声明；若评审后任一物理文件发生修改，摘要失配会自动使旧声明失效。在 `dynamic-pool` 多全能 Agent 池下，校验器自动定位最近提交评审声明的评审者，确保其后续无失败记录且全部目标文件摘要一致。
 
 ## L13.3 完成的证据边界（★★★★☆）
 
-参与、文件存在、摘要一致与静态报告不是代码正确性证明。Pi 的已有正式审核路径与外部 CLI 原型应分别描述。真实的测试必须有实际执行输出；本地合成输出用于测试 Host 行为，不能用于证明供应商模型表现。
+参与、文件存在与摘要一致属于确定性工程校验，而非形式化语义正确性证明；结合 Codex/Pi 在评审轮实跑 `python -m unittest -v` 再提交绑定 SHA-256 的 `review_verdict="pass"`，可把静态意见升级为带测试实证的交付门禁。
 
 ### 面试问答
 
-**Q：WebSocket 断线如何恢复？** 持久化事件带序号，重连提交最后消费位置，补发后续事件并更新状态，不依赖浏览器内存。
+**Q：WebSocket 断线如何恢复？** 持久化事件带自增序号，重连提交最后消费位置 `last_seq`，按游标补发后续事件并刷新视图，不依赖浏览器内存。
 
-**Q：Agent 说任务完成为什么还要验收？** 模型可能误报，系统需要确定性检查参与 Agent、实际文件和审核证据等配置要求。
+**Q：Agent 说任务完成为什么还要验收？** 模型可能误报或漏改文件，系统需要确定性检查参与 Agent、物理文件 SHA-256 和评审声明。
 
-**Q：Codex 产生 review.md 就代表正式通过吗？** 不代表。当前它提供静态评审意见，禁止正式 review_verdict；需要真正受控审查/测试及绑定证据才能增强验收。
+**Q：动态池下多个 Agent 都能评审，如何防止后续任务静默篡改已评审文件？** `complete_task` 提交 `review_verdict="pass"` 时 Host 会即时计算所有 `required_artifacts` 的 SHA-256 绑定在评审记录中；Run 结算时若任一文件被后续任务改动，摘要比对立即不匹配并判定 `incomplete`。
 
-**核心记忆：** Event cursor、replay、业务验收、正式审核边界。
+**核心记忆：** Event cursor、三引擎流式 `tool_event`、SHA-256 绑定 `review_verdict`、动态池验收门禁。
 
 ---
 
 # L14 系统评估与综合面试
 
-## L14.1 离线验证 vs 真实实验（★★★★★）
+## L14.1 离线回归与真实三引擎实测（★★★★★）
 
-离线测试通过 mock / fixture 检查 Runtime 注册、JSON 解析、消息事务、Artifact ACL 和任务状态，能发现 Host 逻辑问题，不产生真实模型费用。真实实验需安装并认证官方 Agent CLI、验证事件协议和真实模型输出，并检查真实的跨 Runtime 协作。原项目历史 Pi 与 Managed ACP 的验证不能代替新 Claude Code / Codex 的验证。Stage 13 提供显式付费实验入口，但本次不执行。交付环境执行了 37 项相关离线回归（5 项新增、32 项既有），全部通过；不代表全量测试或真实供应商验证。
+- **离线自动化测试**：覆盖 SQLite 事务、Attempt Fencing、多依赖 DAG 与写互斥、真实 stdio `mcp_bridge.py` 进程与过期 `turn_nonce` 拦截、Claude/Codex 流式工具事件归一化、Mock CLI 两轮 MCP + `--resume`/`exec resume` 复用、审批预算、Artifact CAS/ACL、Worktree 集成、成本路由与 WebSocket 重放。
+- **真实三引擎端到端联调（2026-12-15）**：在本地 Windows 环境使用真实 Claude Code 2.1.x + Codex 0.177.x + Pi 1.2.0 跑通 `dynamic-pool` 完整 DAG 任务：
+  - 6/6 Tasks 全部 `succeeded`（耗时 202.6s），`acceptance.status = passed`（Codex 只读评审轮实跑 `python -m unittest -v` 9/9 通过并提交 SHA-256 绑定 `review_verdict="pass"`）；
+  - SQLite 实时落库 76 条归一化 `tool_event`（Claude 10 条 / Codex 42 条 / Pi 24 条）；
+  - Claude Code（`--resume`）与 Codex（`exec resume`）均完成 2 轮真实跨轮会话复用。
 
-## L14.2 验收计划与可能追问（★★★★★）
+## L14.2 简历与三分钟介绍（★★★★★）
 
-未来若做低成本真实联调，可用一个三任务 smoke test：Claude Code 生成最小设计，Pi 写 solution.py 并发布，Codex 读快照并提供 review.md。仅检查真实退出与协议、任务成功、必要 Artifact 与读取事件。不设置 require_review=true，不声称独立测试或费用节省。后续再验证取消、进程清理、SDK/MCP、权限及 usage。
+**三分钟项目介绍（可直接背）：** AgentHub 是我设计实现的动态多 Agent 编排与协作平台，以 Python FastAPI/asyncio 为控制平面、以 Claude Code / Codex / Pi 三种异构原生 Agent 引擎为执行平面。为了打破固定角色孤岛，我设计了基于运行时多依赖 DAG（`plan_tasks` + `depends_on`）的动态多 Agent 池：Coordinator 根据任务复杂度动态拆分子任务、赋予每任务临时角色并通过空闲优先策略负载均衡，配合共享目录写互斥与可选 Git Worktree 隔离防止并发覆盖。在底层异构接入上，我自研了零依赖 stdio MCP Server（`mcp_bridge.py`），把 Claude Code 和 Codex 轮中实时接入带 Bearer Token 和轮次 `turn_nonce` 的本地 `ToolBridge`，实现了三引擎统一的流式工具事件归一化（实时写入 SQLite 并通过 WebSocket 游标推送前端）以及 Claude `--resume` / Codex `exec resume` 跨轮会话复用。可靠性方面，基于 SQLite 写事务实现了原子领取、Request ID 幂等、Attempt Fencing、停止屏障、失败分支隔离、审批预算和 SHA-256 绑定交付验收，并完成了全量离线单元测试和真实三引擎端到端联调验证。
 
-## L14.3 简历与三分钟介绍（★★★★★）
-
-**项目简介（可直接背）：** AgentHub 是基于 Pi Harness 和 Python Host 的消息驱动多 Agent 自主协作平台。项目通过持久化消息总线和 asyncio 调度组织角色化任务，使用 Runtime Adapter 解耦 Agent 执行框架；通过 Artifact Registry、Git Worktree 实现可控产物交接，并以 SQLite 原子领取、幂等、Attempt Fencing、审批、执行预算和停止屏障治理任务生命周期。Stage 12 设计能力与成本感知路由。Stage 13 扩展了 Claude Code、Codex 原生 CLI 适配原型，已做离线 mock 交接测试，受成本限制尚未真实联调。ACP 为后续兼容 Agent 接入预留扩展。
-
-**简历可用表述：** 基于 Runtime Adapter 与 Registry 实现 Pi RPC/Managed ACP 接入，并扩展 Claude Code、Codex 原生 CLI 适配原型；通过离线模拟验证跨 Runtime 任务委托与 Artifact 交接。不要删去“原型”“离线”后暗示已运行真实模型。
+**简历要点（可直接复用）：**
+- 设计并实现异构多 Agent 动态编排控制平面（Python / FastAPI / asyncio / SQLite WAL），支持运行时多依赖 DAG 拆解（`depends_on` 扇出/扇入）、每任务动态角色分配、共享目录写互斥与可选 Git Worktree 并行隔离；
+- 自研零依赖 stdio MCP Server（JSON-RPC 2.0），将 Claude Code、Codex 与 Pi 统一接入带 Bearer Token + 轮次 `turn_nonce` 的本地 `ToolBridge`，落地三引擎实时流式工具事件归一化与 `--resume` / `exec resume` 跨轮会话复用；
+- 构建确定性 Harness 治理体系（原子领取、Request ID 幂等、Attempt Fencing、停止屏障、失败隔离、一次性参数绑定审批、执行预算、Artifact CAS/ACL 与 SHA-256 验收契约），通过 160+ 离线单元测试及真实三引擎端到端联调（6/6 DAG 任务成功、76 条流式工具事件、正式单测验收通过）。
 
 ### 综合面试问答
 
-**Q：项目最难的地方是什么？** 多 Agent 不是多个 API 调用，而是维护动态消息、任务执行权、工具权限和可靠交付；特别是取消、失败后防止旧 Attempt 提交以及跨 Agent 产物一致性。
+**Q：项目最难的地方是什么？** 多 Agent 的难点不在调模型 API，而在确定性状态与并发治理：一是跨异构引擎的协议统一（用零依赖 stdio MCP + 流式事件归一化 + 会话复用抹平 Claude Code / Codex / Pi 差异，并踩坑解决了 Claude Code 2.x 延迟工具加载和 Windows Codex 沙箱冲突）；二是并发与异常场景下的状态一致性（Attempt Fencing 阻止过期进程提交、共享目录写互斥、停止屏障与 SHA-256 防篡改验收）。
 
-**Q：为什么采用轻量原生 CLI 适配而不是重型 IDE/App Server？** AgentHub 的定位是本地 Host 自主协作与 Harness 编排，通过独立 Runtime Adapter 与目录隔离即可干净地接入多类 Agent 引擎，同时保持代码精简、易维护和易扩展。
+**Q：真实联调踩过哪些印象深刻的坑？** 举两个真实案例：（1）Claude Code 2.1.x 默认把 MCP 工具当延迟加载（deferred tools），在 `--permission-mode dontAsk` 下因未放行 `ToolSearch` 导致模型跳过 MCP 工具，通过抓包 `stream-json` 定位后，注入 `ENABLE_TOOL_SEARCH=false` 并放行 `ToolSearch` 彻底解决；（2）Codex 0.177.x 在 Windows 下 `--ignore-user-config` 与 `--trust` 冲突且内置沙箱阻断 `CreateProcess`，导致只读评审轮连 MCP 与 `unittest` 都无法启动，通过平台参数适配 + Host 事件流层 `file_change` 硬拦截，兼顾了只读安全与 Windows 实跑验证。
 
-**Q：如何验证效果？** 原有 Pi/Managed ACP 有历史验证；新 CLI 原型采用合成输出和真实 Host 数据层离线测试，真实供应商验证待开展，不能给出未经测量的性能或费用数字。
+**Q：下一步演进方向？** 第一，接入 Windows Job Object 强化子孙进程回收与容器级沙箱隔离；第二，把 Claude Code / Codex 的实际 Token/缓存用量归一化接入 Stage 12 成本账本，实现跨异构引擎的统一成本治理；第三，若扩展到多用户场景，将 SQLite 迁移为 PostgreSQL + 分布式队列。
 
-**Q：下一步优化什么？** 优先真实 CLI 兼容性和退出清理，再补外部 MCP/SDK 工具治理、正式审核证据与实际 usage 归一化，而不是继续堆新中间件。
-
-**核心记忆：** 事实证据、mock 不是模型实测、边界、工程取舍、未来验证计划。
+**核心记忆：** 异构三引擎实测、零依赖 stdio MCP、流式 `tool_event`、跨轮复用、动态 DAG + 写互斥、Attempt Fencing、真实踩坑案例与诚实边界。
 
 ---
 

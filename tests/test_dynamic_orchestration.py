@@ -4,6 +4,7 @@ upgraded native CLI adapters, and preflight diagnostics.
 import asyncio
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,9 +14,11 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from agent_runtime.base import AgentResult
+from agent_runtime.mcp_bridge import TOOLS as MCP_TOOLS, handle_rpc as mcp_handle_rpc
 from agent_runtime.native_cli import (
     ClaudeCodeSession,
     CodexSession,
+    MCP_BRIDGE_SCRIPT,
     _unwrap_npm_cmd,
     parse_claude,
     parse_codex,
@@ -436,6 +439,216 @@ class DynamicSchedulerTests(unittest.IsolatedAsyncioTestCase):
                 roles = {t['assigned_role'] for t in res['tasks']}
                 self.assertEqual(roles, {'Coordinator', 'Backend Engineer', 'QA Auditor', 'Release Lead'})
                 self.assertTrue((ws.files / 'math_ops.py').is_file())
+
+    async def test_mcp_bridge_stdio_and_tool_bridge_auth(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = WorkspaceManager(root / 'ws').create(
+                'mcp-test',
+                configured_team({'AGENTHUB_MODEL_PROFILE': 'dynamic-pool', 'AGENTHUB_ENABLE_NATIVE_CLI': '1'}),
+            )
+            store = AgentStore(root / 'db')
+            bus = PersistentMessageBus(store, ws, max_messages=12)
+            await bus.initialize()
+            sub = store.submit(ws.id, 'mcp-r1', 'claude', 'coordinate')
+            claimed = store.claim(sub['task_id'])
+            from collaboration.message_bus import Delivery
+            delivery = Delivery(
+                workspace_id=ws.id, run_id=sub['run_id'], task_id=claimed['id'], attempt=1,
+                message_id=claimed['message_id'], sender=None, recipient='claude', content='coordinate',
+                parent_message_id=None,
+            )
+
+            async with ToolBridge(bus) as bridge:
+                token = 'tok-mcp-test'
+                bridge._tokens['claude'] = token
+                from collaboration.tool_bridge import _Turn
+                bridge._active['claude'] = _Turn(delivery, nonce='nonce-valid-123')
+                try:
+                    # 1. Spawn real stdio mcp_bridge.py subprocess and run MCP JSON-RPC sequence.
+                    env = {
+                        **os.environ,
+                        'AGENTHUB_TOOL_URL': bridge.url,
+                        'AGENTHUB_TOOL_TOKEN': token,
+                        'AGENTHUB_TURN_NONCE': 'nonce-valid-123',
+                    }
+                    proc = await asyncio.create_subprocess_exec(
+                        sys.executable, '-u', str(MCP_BRIDGE_SCRIPT),
+                        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                        env=env,
+                    )
+                    reqs = [
+                        {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': '2025-03-26'}},
+                        {'jsonrpc': '2.0', 'method': 'notifications/initialized'},
+                        {'jsonrpc': '2.0', 'id': 2, 'method': 'ping'},
+                        {'jsonrpc': '2.0', 'id': 3, 'method': 'tools/list'},
+                        {'jsonrpc': '2.0', 'id': 4, 'method': 'tools/call', 'params': {'name': 'list_agents', 'arguments': {}}},
+                        {'jsonrpc': '2.0', 'id': 5, 'method': 'tools/call', 'params': {'name': 'update_task_note', 'arguments': {'note': 'MCP live note'}}},
+                        {'jsonrpc': '2.0', 'id': 6, 'method': 'tools/call', 'params': {'name': 'complete_task', 'arguments': {'summary': 'MCP done'}}},
+                    ]
+                    payload = '\n'.join(json.dumps(r) for r in reqs) + '\n'
+                    out, err = await asyncio.wait_for(proc.communicate(payload.encode('utf-8')), 10)
+                    self.assertEqual(proc.returncode, 0, err.decode('utf-8', errors='replace'))
+                    responses = [json.loads(line) for line in out.decode('utf-8').splitlines() if line.strip()]
+                    self.assertEqual([r['id'] for r in responses], [1, 2, 3, 4, 5, 6])
+                    self.assertEqual(len(responses[2]['result']['tools']), len(MCP_TOOLS))
+                    self.assertFalse(responses[3]['result']['isError'])
+                    agents_data = json.loads(responses[3]['result']['content'][0]['text'])
+                    self.assertEqual([a['id'] for a in agents_data['agents']], ['claude', 'codex', 'pi'])
+                    self.assertFalse(responses[4]['result']['isError'])
+                    self.assertFalse(responses[5]['result']['isError'])
+                    state = await bridge.dispatch(token, {'action': 'turn_state'})
+                    self.assertTrue(state['has_completion'])
+                    self.assertEqual(state['completion'], 'MCP done')
+                    snap = store.run_snapshot(ws.id, sub['run_id'])
+                    self.assertEqual(snap[0]['progress_note'], 'MCP live note')
+
+                    # 2. Stale turn_nonce must be rejected with isError=True.
+                    bad = await asyncio.to_thread(
+                        mcp_handle_rpc,
+                        {'jsonrpc': '2.0', 'id': 9, 'method': 'tools/call', 'params': {'name': 'list_agents', 'arguments': {}}},
+                        url=bridge.url, token=token, turn_nonce='stale-nonce',
+                    )
+                    self.assertTrue(bad['result']['isError'])
+                finally:
+                    bridge._active.pop('claude', None)
+
+    async def test_native_cli_mcp_streaming_and_session_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mock_claude = root / 'mock_claude.py'
+            mock_codex = root / 'mock_codex.py'
+            log_file = root / 'invocations.jsonl'
+
+            # Mock Claude CLI: validates stream-json + mcp-config + --resume, invokes real ToolBridge via mcp_bridge!
+            mock_claude.write_text(
+                f"""import json, os, sys
+from pathlib import Path
+sys.path.insert(0, {json.dumps(str(Path(__file__).resolve().parent.parent))})
+from agent_runtime.mcp_bridge import call_tool_bridge
+
+argv = sys.argv[1:]
+prompt = sys.stdin.read()
+assert '--output-format' in argv and 'stream-json' in argv and '--verbose' in argv, argv
+cfg_path = argv[argv.index('--mcp-config') + 1]
+cfg = json.loads(Path(cfg_path).read_text(encoding='utf-8'))
+env = cfg['mcpServers']['agenthub']['env']
+resumed = argv[argv.index('--resume') + 1] if '--resume' in argv else None
+with open({json.dumps(str(log_file))}, 'a', encoding='utf-8') as f:
+    f.write(json.dumps({{'cli': 'claude', 'resumed': resumed, 'argv': argv}}) + '\\n')
+
+print(json.dumps({{'type': 'system', 'subtype': 'init', 'session_id': 'sess-claude-001'}}), flush=True)
+if resumed is None:
+    print(json.dumps({{'type': 'assistant', 'message': {{'content': [{{'type': 'tool_use', 'id': 'cl-1', 'name': 'mcp__agenthub__plan_tasks', 'input': {{}}}}]}}}}), flush=True)
+    ok, data = call_tool_bridge(env['AGENTHUB_TOOL_URL'], env['AGENTHUB_TOOL_TOKEN'], env['AGENTHUB_TURN_NONCE'], 'plan_tasks', {{
+        'tasks': [
+            {{'key': 'w1', 'title': 'Write alpha', 'role': 'Builder', 'recipient': 'codex', 'content': 'write alpha.txt', 'mode': 'write'}},
+            {{'key': 'w2', 'title': 'Write beta', 'role': 'Verifier', 'recipient': 'codex', 'content': 'verify alpha.txt', 'mode': 'read', 'depends_on': ['w1']}},
+            {{'key': 'syn', 'title': 'Converge', 'role': 'Lead', 'recipient': 'claude', 'content': 'final summary', 'mode': 'read', 'depends_on': ['w2']}},
+        ]
+    }})
+    assert ok, data
+    print(json.dumps({{'type': 'user', 'message': {{'content': [{{'type': 'tool_result', 'tool_use_id': 'cl-1', 'is_error': False}}]}}}}), flush=True)
+    ok2, data2 = call_tool_bridge(env['AGENTHUB_TOOL_URL'], env['AGENTHUB_TOOL_TOKEN'], env['AGENTHUB_TURN_NONCE'], 'complete_task', {{'summary': 'Planned via live MCP'}})
+    assert ok2, data2
+    print(json.dumps({{'type': 'result', 'subtype': 'success', 'is_error': False, 'session_id': 'sess-claude-001', 'result': 'Planned via live MCP'}}), flush=True)
+else:
+    print(json.dumps({{'type': 'assistant', 'message': {{'content': [{{'type': 'tool_use', 'id': 'cl-2', 'name': 'Read', 'input': {{'file_path': 'alpha.txt'}}}}]}}}}), flush=True)
+    print(json.dumps({{'type': 'user', 'message': {{'content': [{{'type': 'tool_result', 'tool_use_id': 'cl-2', 'is_error': False}}]}}}}), flush=True)
+    ok2, data2 = call_tool_bridge(env['AGENTHUB_TOOL_URL'], env['AGENTHUB_TOOL_TOKEN'], env['AGENTHUB_TURN_NONCE'], 'complete_task', {{'summary': 'Resumed and converged'}})
+    assert ok2, data2
+    print(json.dumps({{'type': 'result', 'subtype': 'success', 'is_error': False, 'session_id': 'sess-claude-001', 'result': 'Resumed and converged'}}), flush=True)
+""",
+                encoding='utf-8',
+            )
+
+            # Mock Codex CLI: validates exec --json / exec resume --json + -c mcp_servers.agenthub.env.*, invokes real ToolBridge!
+            mock_codex.write_text(
+                f"""import json, os, sys
+from pathlib import Path
+sys.path.insert(0, {json.dumps(str(Path(__file__).resolve().parent.parent))})
+from agent_runtime.mcp_bridge import call_tool_bridge
+
+argv = sys.argv[1:]
+prompt = sys.stdin.read()
+assert argv[0] == 'exec' and '--json' in argv and '--ignore-user-config' in argv, argv
+resumed = argv[-2] if len(argv) >= 3 and argv[1] == 'resume' else None
+env = {{}}
+for i, tok in enumerate(argv):
+    if tok == '-c' and i + 1 < len(argv):
+        kv = argv[i + 1]
+        if kv.startswith('mcp_servers.agenthub.env.'):
+            k, v = kv[len('mcp_servers.agenthub.env.'):].split('=', 1)
+            env[k] = json.loads(v)
+assert 'AGENTHUB_TOOL_URL' in env and 'AGENTHUB_TURN_NONCE' in env, env
+with open({json.dumps(str(log_file))}, 'a', encoding='utf-8') as f:
+    f.write(json.dumps({{'cli': 'codex', 'resumed': resumed, 'argv': argv}}) + '\\n')
+
+print(json.dumps({{'type': 'thread.started', 'thread_id': 'thread-codex-001'}}), flush=True)
+if resumed is None:
+    print(json.dumps({{'type': 'item.started', 'item': {{'id': 'cx-1', 'type': 'file_change', 'changes': [{{'path': 'alpha.txt'}}]}}}}), flush=True)
+    Path('alpha.txt').write_text('hello-mcp\\n', encoding='utf-8')
+    print(json.dumps({{'type': 'item.completed', 'item': {{'id': 'cx-1', 'type': 'file_change', 'status': 'completed', 'changes': [{{'path': 'alpha.txt'}}]}}}}), flush=True)
+    print(json.dumps({{'type': 'item.started', 'item': {{'id': 'cx-2', 'type': 'mcp_tool_call', 'tool': 'update_task_note'}}}}), flush=True)
+    ok, d = call_tool_bridge(env['AGENTHUB_TOOL_URL'], env['AGENTHUB_TOOL_TOKEN'], env['AGENTHUB_TURN_NONCE'], 'update_task_note', {{'note': 'Codex wrote alpha.txt'}})
+    assert ok, d
+    print(json.dumps({{'type': 'item.completed', 'item': {{'id': 'cx-2', 'type': 'mcp_tool_call', 'tool': 'update_task_note', 'status': 'completed'}}}}), flush=True)
+    ok2, d2 = call_tool_bridge(env['AGENTHUB_TOOL_URL'], env['AGENTHUB_TOOL_TOKEN'], env['AGENTHUB_TURN_NONCE'], 'complete_task', {{'summary': 'Wrote alpha.txt via Codex'}})
+    assert ok2, d2
+    print(json.dumps({{'type': 'item.completed', 'item': {{'id': 'cx-msg', 'type': 'agent_message', 'text': 'Wrote alpha.txt via Codex'}}}}), flush=True)
+else:
+    print(json.dumps({{'type': 'item.started', 'item': {{'id': 'cx-3', 'type': 'command_execution'}}}}), flush=True)
+    print(json.dumps({{'type': 'item.completed', 'item': {{'id': 'cx-3', 'type': 'command_execution', 'exit_code': 0}}}}), flush=True)
+    ok2, d2 = call_tool_bridge(env['AGENTHUB_TOOL_URL'], env['AGENTHUB_TOOL_TOKEN'], env['AGENTHUB_TURN_NONCE'], 'complete_task', {{'summary': 'Verified alpha.txt on resumed thread', 'review_verdict': 'pass'}})
+    assert ok2, d2
+    print(json.dumps({{'type': 'item.completed', 'item': {{'id': 'cx-msg2', 'type': 'agent_message', 'text': 'Verified alpha.txt on resumed thread'}}}}), flush=True)
+print(json.dumps({{'type': 'turn.completed'}}), flush=True)
+""",
+                encoding='utf-8',
+            )
+
+            env = {
+                'AGENTHUB_MODEL_PROFILE': 'dynamic-pool',
+                'AGENTHUB_ENABLE_NATIVE_CLI': '1',
+                'AGENTHUB_NATIVE_CLI_WORKSPACE': '1',
+                'AGENTHUB_CLAUDE_CODE_MODEL': 'default',
+                'AGENTHUB_CODEX_MODEL': 'default',
+                'AGENTHUB_COST_ROUTING_CONFIG': '',
+                'AGENTHUB_CLAUDE_CODE_ARGV_JSON': json.dumps([sys.executable, '-u', str(mock_claude)]),
+                'AGENTHUB_CODEX_ARGV_JSON': json.dumps([sys.executable, '-u', str(mock_codex)]),
+            }
+            with patch.dict(os.environ, env, clear=False):
+                ws = WorkspaceManager(root / 'ws').create('live-mcp', configured_team(env))
+                store = AgentStore(root / 'db')
+                bus = PersistentMessageBus(store, ws, max_messages=16)
+                async with ToolBridge(bus) as bridge:
+                    async with bridge.make_team() as team:
+                        res = await AgentScheduler(bus, bridge, team, max_parallel=3, persist_tools=True).run(
+                            'mcp-run', 'claude', 'Build and verify alpha.txt',
+                            {'required_agents': ['claude', 'codex'], 'required_artifacts': ['alpha.txt'], 'require_review': True},
+                        )
+                        snap_team = {s['agent_id']: s for s in team.snapshot()}
+                self.assertEqual(res['status'], 'succeeded', res)
+                self.assertEqual(res['acceptance']['status'], 'passed', res)
+                self.assertTrue((ws.files / 'alpha.txt').is_file())
+                self.assertEqual(snap_team['claude']['remote_session_id'], 'sess-claude-001')
+                self.assertEqual(snap_team['codex']['remote_session_id'], 'thread-codex-001')
+
+                invocations = [json.loads(line) for line in log_file.read_text(encoding='utf-8').splitlines() if line.strip()]
+                claude_inv = [x for x in invocations if x['cli'] == 'claude']
+                codex_inv = [x for x in invocations if x['cli'] == 'codex']
+                self.assertEqual([x['resumed'] for x in claude_inv], [None, 'sess-claude-001'])
+                self.assertEqual([x['resumed'] for x in codex_inv], [None, 'thread-codex-001'])
+
+                events = store.events_after(res['run_id'], 0, 500)
+                tool_events = [e for e in events if e['kind'] == 'tool_event']
+                tool_names = {(e['payload']['agent_id'], e['payload']['tool_name'], e['payload']['phase']) for e in tool_events}
+                self.assertIn(('claude', 'plan_tasks', 'start'), tool_names)
+                self.assertIn(('claude', 'plan_tasks', 'end'), tool_names)
+                self.assertIn(('claude', 'read', 'start'), tool_names)
+                self.assertIn(('codex', 'edit', 'start'), tool_names)
+                self.assertIn(('codex', 'update_task_note', 'end'), tool_names)
+                self.assertIn(('codex', 'bash', 'end'), tool_names)
 
 
 if __name__ == '__main__':

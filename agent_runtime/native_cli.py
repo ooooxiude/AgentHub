@@ -1,12 +1,14 @@
-"""Native CLI adapters for Claude Code and Codex with automatic CLI discovery.
+"""Native CLI adapters for Claude Code and Codex with automatic CLI discovery,
+real-time MCP ToolBridge integration, streaming tool events, and session resume.
 
-Supports two modes:
+Supports two execution modes:
 - Default strict text-only mode (Stage 13 compatible): isolated temporary cwd,
   native tools disabled, bounded JSON action proposals only.
 - Workspace mode (AGENTHUB_NATIVE_CLI_WORKSPACE=1): runs in the actual workspace
-  directory with read-only inspection enabled for Architect (Claude Code) and
-  Reviewer (Codex), supports dynamic plan_tasks DAG orchestration and workspace-
-  verified review_verdict from Codex.
+  directory, injects the local AgentHub stdio MCP server so Claude Code and Codex
+  invoke ToolBridge collaboration tools in real time mid-turn, streams normalized
+  tool_execution_start/end events line-by-line to the Host/UI, and persists
+  session_id / thread_id for cross-turn session resume within the workspace.
 """
 import asyncio
 import inspect
@@ -15,16 +17,19 @@ import os
 import re
 import shutil
 import signal
+import sys
 import tempfile
 from pathlib import Path
 from urllib.request import getproxies
 from uuid import uuid4
 
 from .base import AgentResult
+from .tool_events import claude_stream_tool_events, codex_stream_tool_events
 
 NATIVE_RUNTIMES = ('claude-code', 'codex')
 MAX_OUTPUT = 2 * 1024 * 1024
 MAX_ARTIFACT_CHARS = 12000
+MCP_BRIDGE_SCRIPT = Path(__file__).resolve().parent / 'mcp_bridge.py'
 
 _NPM_BIN_HINTS = {
     'claude-code': (
@@ -53,7 +58,6 @@ def _unwrap_npm_cmd(cmd_path: Path, runtime: str) -> list[str] | None:
     """Safely resolve a Windows npm .cmd shim to [exe] or [node.exe, cli.js] without invoking a shell."""
     node_exe = shutil.which('node')
     parent = cmd_path.parent
-    # 1. Check well-known package entry points relative to the .cmd directory.
     for hint in _NPM_BIN_HINTS.get(runtime, ()):
         candidate = parent.joinpath(*hint)
         if candidate.is_file():
@@ -62,7 +66,6 @@ def _unwrap_npm_cmd(cmd_path: Path, runtime: str) -> list[str] | None:
                 return [resolved]
             if node_exe:
                 return [node_exe, resolved]
-    # 2. Parse standard npm shim target inside node_modules (bounded read).
     try:
         content = cmd_path.read_text(encoding='utf-8', errors='ignore')[:8192]
     except OSError:
@@ -198,14 +201,12 @@ def _extract_proposal_dict(text):
         return _object(stripped)
     except (json.JSONDecodeError, ValueError):
         pass
-    # 1. Try fenced JSON blocks (prefer the last one, as models explain then emit final JSON).
     fences = re.findall(r'```(?:json)?\s*\r?\n(.*?)\r?\n```', stripped, re.DOTALL | re.IGNORECASE)
     for block in reversed(fences):
         try:
             return _object(block)
         except (json.JSONDecodeError, ValueError):
             continue
-    # 2. Scan for a balanced JSON object containing proposal key "summary".
     decoder = json.JSONDecoder()
     for match in re.finditer(r'\{', stripped):
         try:
@@ -310,24 +311,32 @@ def validate_proposal(value, *, allow_review_verdict=False):
 
 
 class NativeCLISession:
-    fresh_turns = True
     runtime = ''
     provider_name = ''
     executable = ''
 
-    def __init__(self, workspace, provider, model, extensions=(), extra_env=None, host_call=None):
+    def __init__(self, workspace, provider, model, extensions=(), extra_env=None, host_call=None, bridge_config=None, host_turn_state=None):
         if provider != self.provider_name or not model.strip():
             raise ValueError('Native CLI provider/model mismatch')
         self.workspace = Path(workspace).resolve()
         self.model = model.strip()
         self.host_call = host_call
+        self.bridge_config = dict(bridge_config) if bridge_config else None
+        self.host_turn_state = host_turn_state
         self.workspace_mode = os.getenv('AGENTHUB_NATIVE_CLI_WORKSPACE') == '1'
+        self.remote_session_id: str | None = None
         self._turn_writable = False
+        self._turn_mcp_env: dict[str, str] | None = None
+        self._turn_mcp_file: Path | None = None
         self._process = None
         self._closed = False
         self._directory = None
         self._lock = asyncio.Lock()
         self._command = None
+
+    @property
+    def fresh_turns(self) -> bool:
+        return not (self.workspace_mode and self.bridge_config is not None and self.remote_session_id is not None)
 
     @property
     def pid(self):
@@ -357,7 +366,6 @@ class NativeCLISession:
             else {'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'CODEX_API_KEY', 'CODEX_HOME'}
         )
         env = {k: v for k, v in os.environ.items() if k.upper() in common | auth}
-        # On Windows, Rust CLIs (e.g. Codex) do not automatically read WinINET registry proxies.
         if os.name == 'nt' and not any(k.upper() in ('HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY') for k in env):
             sys_proxies = getproxies()
             if sys_proxies.get('https'):
@@ -366,6 +374,8 @@ class NativeCLISession:
                 env['HTTP_PROXY'] = sys_proxies['http']
             if ('HTTPS_PROXY' in env or 'HTTP_PROXY' in env) and not any(k.upper() == 'NO_PROXY' for k in env):
                 env['NO_PROXY'] = '127.0.0.1,localhost'
+        if self.runtime == 'claude-code' and self._turn_mcp_file is not None:
+            env['ENABLE_TOOL_SEARCH'] = 'false'
         return env
 
     async def _collect(self, stream, limit):
@@ -382,10 +392,10 @@ class NativeCLISession:
         cwd = str(self.workspace) if self.workspace_mode else self._directory.name
         if self.workspace_mode:
             self.workspace.mkdir(parents=True, exist_ok=True)
-        # Shield spawn so cancellation cannot lose ownership of a just-created child.
         spawn = asyncio.create_task(asyncio.create_subprocess_exec(
             *args, cwd=cwd, env=self._env(),
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, **kw,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            limit=4 * 1024 * 1024, **kw,
         ))
         try:
             self._process = await asyncio.shield(spawn)
@@ -419,6 +429,62 @@ class NativeCLISession:
             await self._terminate()
             await asyncio.gather(*jobs, return_exceptions=True)
 
+    async def _invoke_stream(self, prompt, on_line):
+        """Stream stdout line-by-line so tool lifecycle events reach Host/UI in real time."""
+        args = self.command_args()
+        kw = {'start_new_session': True} if os.name != 'nt' else {}
+        cwd = str(self.workspace) if self.workspace_mode else self._directory.name
+        if self.workspace_mode:
+            self.workspace.mkdir(parents=True, exist_ok=True)
+        spawn = asyncio.create_task(asyncio.create_subprocess_exec(
+            *args, cwd=cwd, env=self._env(),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            limit=4 * 1024 * 1024, **kw,
+        ))
+        try:
+            self._process = await asyncio.shield(spawn)
+        except asyncio.CancelledError:
+            self._process = await spawn
+            await self._terminate()
+            raise
+        p = self._process
+
+        async def write():
+            p.stdin.write(prompt.encode('utf-8'))
+            await p.stdin.drain()
+            p.stdin.close()
+
+        async def read_lines():
+            total = 0
+            while True:
+                raw_line = await p.stdout.readline()
+                if not raw_line:
+                    break
+                total += len(raw_line)
+                if total > MAX_OUTPUT:
+                    raise ValueError('CLI output limit exceeded')
+                line = raw_line.decode('utf-8', errors='replace').strip()
+                if line:
+                    await on_line(line)
+
+        jobs = [
+            asyncio.create_task(write()),
+            asyncio.create_task(read_lines()),
+            asyncio.create_task(self._collect(p.stderr, MAX_OUTPUT)),
+            asyncio.create_task(p.wait()),
+        ]
+        try:
+            _, _, err, code = await asyncio.gather(*jobs)
+            if code != 0:
+                detail = _sanitize_stderr(err)
+                raise RuntimeError(f'Native CLI exited with code {code}' + (f': {detail}' if detail else ''))
+        finally:
+            for j in jobs:
+                if not j.done():
+                    j.cancel()
+            await self._terminate()
+            await asyncio.gather(*jobs, return_exceptions=True)
+
     async def _terminate(self):
         p = self._process
         if p is None:
@@ -435,8 +501,128 @@ class NativeCLISession:
         finally:
             self._process = None
 
+    def _cleanup_turn_mcp(self):
+        self._turn_mcp_env = None
+        if self._turn_mcp_file is not None:
+            try:
+                self._turn_mcp_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._turn_mcp_file = None
+
+    def _use_live_mcp_stream(self) -> bool:
+        return (
+            self.workspace_mode
+            and self.bridge_config is not None
+            and self.host_turn_state is not None
+            and type(self)._invoke is NativeCLISession._invoke
+        )
+
     def parse_output(self, raw):
         return self.parse(raw)
+
+    async def _run_mcp_streaming_turn(self, message, emit):
+        """Real-time MCP ToolBridge + streaming tool events + cross-turn session resume."""
+        state = await self.host_turn_state()
+        turn_nonce = state['turn_nonce']
+        self._turn_mcp_env = {
+            'AGENTHUB_TOOL_URL': self.bridge_config['url'],
+            'AGENTHUB_TOOL_TOKEN': self.bridge_config['token'],
+            'AGENTHUB_TURN_NONCE': turn_nonce,
+        }
+        if self.runtime == 'claude-code':
+            cfg_path = Path(self._directory.name) / f'mcp-{uuid4().hex[:8]}.json'
+            cfg_path.write_text(
+                json.dumps({
+                    'mcpServers': {
+                        'agenthub': {
+                            'command': sys.executable,
+                            'args': ['-u', str(MCP_BRIDGE_SCRIPT)],
+                            'env': self._turn_mcp_env,
+                        }
+                    }
+                }),
+                encoding='utf-8',
+            )
+            self._turn_mcp_file = cfg_path
+
+        await emit({
+            'type': 'runtime_native_start',
+            'runtime': self.runtime,
+            'workspace_mode': True,
+            'writable': self._turn_writable,
+            'mcp_enabled': True,
+            'resumed': self.remote_session_id is not None,
+        })
+
+        final_text = ''
+        settled = False
+        failure_msg = None
+        seen_names: dict[str, str] = {}
+
+        async def on_line(line: str):
+            nonlocal final_text, settled, failure_msg
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                return
+            if not isinstance(ev, dict):
+                return
+            if self.runtime == 'claude-code':
+                sid = ev.get('session_id')
+                if isinstance(sid, str) and sid:
+                    self.remote_session_id = sid
+                for tool_ev in claude_stream_tool_events(ev, seen_names):
+                    await emit(tool_ev)
+                if ev.get('type') == 'result':
+                    if ev.get('is_error') is False and ev.get('subtype') == 'success':
+                        settled = True
+                        if isinstance(ev.get('result'), str):
+                            final_text = ev['result']
+                    else:
+                        failure_msg = str(ev.get('result') or ev.get('subtype') or 'Claude Code turn failed')[:240]
+            else:
+                kind = ev.get('type')
+                if kind == 'thread.started' and isinstance(ev.get('thread_id'), str) and ev['thread_id']:
+                    self.remote_session_id = ev['thread_id']
+                for tool_ev in codex_stream_tool_events(ev):
+                    await emit(tool_ev)
+                if kind in ('error', 'turn.failed'):
+                    failure_msg = str(ev.get('message') or ev.get('error') or 'Codex reported failure')[:240]
+                elif kind == 'item.completed':
+                    item = ev.get('item') or {}
+                    if not self._turn_writable and item.get('type') == 'file_change':
+                        failure_msg = 'Codex read-only task mutated files'
+                    if item.get('type') == 'agent_message' and isinstance(item.get('text'), str):
+                        final_text = item['text']
+                elif kind == 'turn.completed':
+                    settled = True
+
+        try:
+            await self._invoke_stream(message, on_line)
+        except Exception:
+            self.remote_session_id = None
+            raise
+        finally:
+            self._cleanup_turn_mcp()
+
+        if failure_msg:
+            self.remote_session_id = None
+            raise RuntimeError(failure_msg)
+        if not settled:
+            self.remote_session_id = None
+            raise RuntimeError(f'{self.runtime} turn incomplete')
+
+        post_state = await self.host_turn_state()
+        if not post_state.get('has_completion'):
+            summary = final_text.strip()[:4000] if final_text.strip() else 'Completed workspace actions.'
+            await self.host_call('complete_task', {'summary': summary})
+            output = summary
+        else:
+            output = final_text.strip()[:4000] if final_text.strip() else (post_state.get('completion') or 'Completed.')
+
+        await emit({'type': 'runtime_native_end', 'runtime': self.runtime, 'remote_session_id': self.remote_session_id})
+        return output
 
     async def prompt(self, message, timeout=120, on_event=None):
         task = str(uuid4())
@@ -455,14 +641,19 @@ class NativeCLISession:
 
             try:
                 async with asyncio.timeout(timeout):
-                    agents = (await call('list_agents', {}))['agents']
-                    allowed = {a['id'] for a in agents}
                     task_board = await call('list_run_tasks', {})
-                    run_tasks = task_board['tasks']
                     cur = task_board.get('current_task') or {}
                     agent_role = cur.get('agent_role', '')
                     task_mode = cur.get('mode', 'auto')
                     self._turn_writable = bool(self.workspace_mode and agent_role == 'worker' and task_mode != 'read')
+
+                    if self._use_live_mcp_stream():
+                        output = await self._run_mcp_streaming_turn(message, emit)
+                        return AgentResult(task, True, output=output, usage={})
+
+                    agents = (await call('list_agents', {}))['agents']
+                    allowed = {a['id'] for a in agents}
+                    run_tasks = task_board['tasks']
                     meta = (await call('list_artifacts', {}))['artifacts']
                     evidence = []
                     remaining = MAX_ARTIFACT_CHARS
@@ -542,7 +733,6 @@ class NativeCLISession:
                         complete_params['review_verdict'] = proposal['review_verdict']
                     await call('complete_task', complete_params)
                     await emit({'type': 'runtime_native_end', 'runtime': self.runtime})
-                    # No provider token normalization has been validated. Never invent usage.
                     return AgentResult(task, True, output=proposal['summary'], usage={})
             except asyncio.CancelledError:
                 raise
@@ -551,6 +741,8 @@ class NativeCLISession:
 
     async def close(self):
         self._closed = True
+        self.remote_session_id = None
+        self._cleanup_turn_mcp()
         await self._terminate()
         if self._directory:
             self._directory.cleanup()
@@ -617,6 +809,18 @@ class ClaudeCodeSession(NativeCLISession):
 
     def command_args(self):
         model_args = [] if self.model.lower() in ('default', 'auto') else ['--model', self.model]
+        if self.workspace_mode and self._turn_mcp_file is not None:
+            resume_args = ['--resume', self.remote_session_id] if self.remote_session_id else []
+            tools = 'Read,Glob,Grep,Edit,Write,Bash,ToolSearch,mcp__agenthub__*' if self._turn_writable else 'Read,Glob,Grep,ToolSearch,mcp__agenthub__*'
+            disallowed = [] if self._turn_writable else ['--disallowedTools', 'Bash,Edit,Write,NotebookEdit']
+            max_turns = '12' if self._turn_writable else '8'
+            return [
+                *self._command, '-p', '--output-format', 'stream-json', '--verbose',
+                *model_args, *resume_args,
+                '--allowedTools', tools, *disallowed,
+                '--strict-mcp-config', '--mcp-config', str(self._turn_mcp_file),
+                '--max-turns', max_turns, '--permission-mode', 'dontAsk',
+            ]
         if self.workspace_mode:
             if self._turn_writable:
                 return [
@@ -658,13 +862,47 @@ class CodexSession(NativeCLISession):
             fallback_plain_text=self.workspace_mode,
         )
 
+    def _mcp_toml_args(self) -> list[str]:
+        if not self._turn_mcp_env:
+            return []
+        args = [
+            '-c', f'mcp_servers.agenthub.command={json.dumps(sys.executable)}',
+            '-c', f'mcp_servers.agenthub.args={json.dumps(["-u", str(MCP_BRIDGE_SCRIPT)])}',
+        ]
+        for k, v in self._turn_mcp_env.items():
+            args.extend(['-c', f'mcp_servers.agenthub.env.{k}={json.dumps(v)}'])
+        return args
+
     def command_args(self):
         model_args = [] if self.model.lower() in ('default', 'auto') else ['--model', self.model]
-        # Always pass --ignore-user-config so heavy Desktop MCP plugins/hooks in config.toml
-        # do not stall headless runs; Codex still uses $CODEX_HOME/auth.json for official login.
+        mcp_args = self._mcp_toml_args()
+        if self.workspace_mode and mcp_args:
+            if self.remote_session_id:
+                sandbox_args = (
+                    ['--dangerously-bypass-approvals-and-sandbox']
+                    if os.name == 'nt'
+                    else (['-c', 'approval_policy="never"', '-c', 'sandbox_mode="workspace-write"']
+                          if self._turn_writable
+                          else ['-c', 'approval_policy="never"', '-c', 'sandbox_mode="read-only"'])
+                )
+                return [
+                    *self._command, 'exec', 'resume', '--json',
+                    '--ignore-user-config', '--skip-git-repo-check',
+                    '-c', 'web_search="disabled"', *mcp_args, *sandbox_args, *model_args,
+                    self.remote_session_id, '-',
+                ]
+            if os.name == 'nt':
+                sandbox_args = ['--dangerously-bypass-approvals-and-sandbox']
+            else:
+                sandbox = 'workspace-write' if self._turn_writable else 'read-only'
+                sandbox_args = ['-c', 'approval_policy="never"', '--sandbox', sandbox]
+            return [
+                *self._command, 'exec', '--json',
+                '--ignore-user-config', '--skip-git-repo-check',
+                '-c', 'web_search="disabled"', *mcp_args, *sandbox_args, *model_args, '-',
+            ]
+        # Legacy / non-MCP invocation path.
         if self._turn_writable and os.name == 'nt':
-            # On Windows under --ignore-user-config, Codex workspace-write blocks CreateProcess;
-            # writable worker turns rely on host cwd scoping + bypass flag while read tasks stay read-only.
             sandbox_args = ['--dangerously-bypass-approvals-and-sandbox']
         else:
             sandbox = 'workspace-write' if self._turn_writable else 'read-only'

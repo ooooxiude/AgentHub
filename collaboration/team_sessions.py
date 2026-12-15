@@ -41,6 +41,7 @@ class TeamSessions:
         return [{'agent_id': a.id, 'session_id': self.workspace.session_id(a.id),
                  'runtime': a.runtime, 'provider': a.provider, 'model': s.selected_model or a.model, 'state': s.state,
                  'pid': s.session.pid if s.session else None,
+                 'remote_session_id': getattr(s.session, 'remote_session_id', None) if s.session else None,
                  'turns': s.turns, 'generation': s.generation}
                 for a in self.workspace.agents for s in [self._slots[a.id]]]
 
