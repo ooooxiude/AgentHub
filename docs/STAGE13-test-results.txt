@@ -1,0 +1,52 @@
+Stage 13 offline verification (2026-12-14)
+No paid API calls; no actual Claude Code/Codex/Pi vendor CLI launches.
+Synthetic output fixtures, local subprocess and existing regression tests only.
+Command: AGENTHUB_COST_ROUTING_CONFIG='' python -m unittest tests.test_native_cli tests.test_runtime_registry tests.test_model_profile tests.test_team_sessions tests.test_tool_bridge tests.test_cost_routing -v
+
+test_disabled (tests.test_native_cli.NativeTests.test_disabled) ... ok
+test_local_subprocess_and_timeout (tests.test_native_cli.NativeTests.test_local_subprocess_and_timeout) ... ok
+test_parsers_fail_closed (tests.test_native_cli.NativeTests.test_parsers_fail_closed) ... ok
+test_registration_and_default (tests.test_native_cli.NativeTests.test_registration_and_default) ... ok
+test_three_runtime_mock_handoff (tests.test_native_cli.NativeTests.test_three_runtime_mock_handoff) ... ok
+test_acp_two_turns_and_routing (tests.test_runtime_registry.RuntimeTests.test_acp_two_turns_and_routing) ... ok
+test_registry (tests.test_runtime_registry.RuntimeTests.test_registry) ... ok
+test_timeout_closes_child (tests.test_runtime_registry.RuntimeTests.test_timeout_closes_child) ... ok
+test_other_relay_keys_not_inherited (tests.test_model_profile.ProcessEnvTests.test_other_relay_keys_not_inherited) ... ok
+test_default (tests.test_model_profile.ProfileTests.test_default) ... ok
+test_invalid_and_merge (tests.test_model_profile.ProfileTests.test_invalid_and_merge) ... ok
+test_role_snapshot_and_no_keys (tests.test_model_profile.ProfileTests.test_role_snapshot_and_no_keys) ... ok
+test_cancel (tests.test_team_sessions.TeamTests.test_cancel) ... ok
+test_close (tests.test_team_sessions.TeamTests.test_close) ... ok
+test_failure_reset (tests.test_team_sessions.TeamTests.test_failure_reset) ... ok
+test_invalid (tests.test_team_sessions.TeamTests.test_invalid) ... ok
+test_isolation (tests.test_team_sessions.TeamTests.test_isolation) ... ok
+test_lazy_and_reuse (tests.test_team_sessions.TeamTests.test_lazy_and_reuse) ... ok
+test_parallel (tests.test_team_sessions.TeamTests.test_parallel) ... ok
+test_serial (tests.test_team_sessions.TeamTests.test_serial) ... ok
+test_http_round_trip (tests.test_tool_bridge.BridgeTests.test_http_round_trip) ... ok
+test_identity_and_stale (tests.test_tool_bridge.BridgeTests.test_identity_and_stale) ... ok
+test_node_extension_http (tests.test_tool_bridge.BridgeTests.test_node_extension_http) ... ok
+test_nonce_rotates (tests.test_tool_bridge.BridgeTests.test_nonce_rotates) ... ok
+test_actual_overrun_blocks_next_admission (tests.test_cost_routing.CostTests.test_actual_overrun_blocks_next_admission) ... ok
+test_cache_cost (tests.test_cost_routing.CostTests.test_cache_cost) ... ok
+test_capability_delegation_idempotent_load (tests.test_cost_routing.CostTests.test_capability_delegation_idempotent_load) ... ok
+test_capability_http_scheduler (tests.test_cost_routing.CostTests.test_capability_http_scheduler) ... ok
+test_concurrency_and_unknown (tests.test_cost_routing.CostTests.test_concurrency_and_unknown) ... ok
+test_explicit_new_run_escalation (tests.test_cost_routing.CostTests.test_explicit_new_run_escalation) ... ok
+test_filter_cost_context_capability (tests.test_cost_routing.CostTests.test_filter_cost_context_capability) ... ok
+test_managed_usage_multiround (tests.test_cost_routing.CostTests.test_managed_usage_multiround) ... ok
+test_other_provider_registry_mock_only (tests.test_cost_routing.CostTests.test_other_provider_registry_mock_only) ... ok
+test_parallel_admission_atomic (tests.test_cost_routing.CostTests.test_parallel_admission_atomic) ... ok
+test_reserve_settle_idempotent (tests.test_cost_routing.CostTests.test_reserve_settle_idempotent) ... ok
+test_run_budget (tests.test_cost_routing.CostTests.test_run_budget) ... ok
+test_scheduler_real_bridge_mock_model (tests.test_cost_routing.CostTests.test_scheduler_real_bridge_mock_model) ... Executing <Task pending name='Task-340' coro=<ToolBridge.dispatch() running at /mnt/data/stage13_work/AgentHub/collaboration/tool_bridge.py:232> wait_for=<Future pending cb=[_chain_future.<locals>._call_check_cancel() at /usr/lib/python3.13/asyncio/futures.py:384, Task.task_wakeup()] created at /usr/lib/python3.13/asyncio/base_events.py:459> cb=[_chain_future.<locals>._call_set_state() at /usr/lib/python3.13/asyncio/futures.py:391] created at /usr/lib/python3.13/asyncio/tasks.py:748> took 0.110 seconds
+ok
+
+----------------------------------------------------------------------
+Ran 37 tests in 11.867s
+
+OK
+
+Paid entrypoint guard (no flags; exit code 2):
+usage: test_native_cli_live.py [-h] [--live] [--accept-provider-charges]
+test_native_cli_live.py: error: Requires --live AND --accept-provider-charges; no API call made

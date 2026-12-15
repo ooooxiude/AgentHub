@@ -1,0 +1,49 @@
+# Local credentials and execution data
+.env
+.env.*
+!.env.example
+WorkDatabase/
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-wal
+*.db-shm
+# Local Python and JS artifacts
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+node_modules/
+*.log
+
+# Credentials, private keys, editor files and local exports
+.pi/
+.ssh/
+auth.json
+credentials.json
+secrets.json
+id_rsa
+id_ed25519
+*.pem
+*.key
+*.p12
+*.pfx
+*.sqlite-*
+*.db-journal
+*.sqlite3-journal
+*.bak
+*.zip
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+.coverage
+htmlcov/
+dist/
+build/
+
+# Local routing configuration (no API keys should be placed here)
+config/cost-routing.local.json

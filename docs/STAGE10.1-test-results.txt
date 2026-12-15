@@ -1,0 +1,20 @@
+test_fifo_persistent_merge (tests.test_integration.IntegrationTests.test_fifo_persistent_merge) ... ok
+test_lock_and_host (tests.test_integration.IntegrationTests.test_lock_and_host) ... ok
+test_overlap_with_landed_changes (tests.test_integration.IntegrationTests.test_overlap_with_landed_changes) ... ok
+test_recover_committed_merge (tests.test_integration.IntegrationTests.test_recover_committed_merge) ... ok
+test_recovery_barrier (tests.test_integration.IntegrationTests.test_recovery_barrier) ... ok
+test_scope_approval (tests.test_integration.IntegrationTests.test_scope_approval) ... ok
+test_scope_conflict_and_release (tests.test_integration.IntegrationTests.test_scope_conflict_and_release) ... ok
+test_scope_violation (tests.test_integration.IntegrationTests.test_scope_violation) ... ok
+test_stale_source (tests.test_integration.IntegrationTests.test_stale_source) ... ok
+test_validation_abort (tests.test_integration.IntegrationTests.test_validation_abort) ... ok
+
+----------------------------------------------------------------------
+Ran 10 tests in 1.719s
+
+OK
+
+----------------------------------------------------------------------
+Ran 123 tests in 20.929s
+
+OK

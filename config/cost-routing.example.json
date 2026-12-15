@@ -1,0 +1,68 @@
+{
+  "deepseek_only": true,
+  "run_budget_usd": 0.5,
+  "task_budget_usd": 0.2,
+  "input_overhead_tokens": 4096,
+  "escalate_next_run": false,
+  "profiles": [
+    {
+      "provider": "deepseek",
+      "model": "deepseek-flash",
+      "runtime": "pi",
+      "capabilities": [
+        "planning",
+        "coding",
+        "review",
+        "communication"
+      ],
+      "tier": 1,
+      "context_window": 32000,
+      "output_tokens": 2048,
+      "input_price": null,
+      "output_price": null,
+      "max_concurrency": 2
+    },
+    {
+      "provider": "deepseek",
+      "model": "REPLACE_WITH_EXACT_DEEPSEEK_MODEL_ID",
+      "runtime": "acp-managed",
+      "capabilities": [
+        "communication"
+      ],
+      "tier": 1,
+      "context_window": 32000,
+      "output_tokens": 2048,
+      "input_price": null,
+      "output_price": null,
+      "max_concurrency": 1
+    }
+  ],
+  "agents": {
+    "architect": {
+      "capabilities": [
+        "planning",
+        "communication"
+      ],
+      "models": [
+        "deepseek-flash"
+      ]
+    },
+    "developer": {
+      "capabilities": [
+        "coding"
+      ],
+      "models": [
+        "deepseek-flash"
+      ]
+    },
+    "reviewer": {
+      "capabilities": [
+        "communication"
+      ],
+      "models": [
+        "deepseek-flash",
+        "REPLACE_WITH_EXACT_DEEPSEEK_MODEL_ID"
+      ]
+    }
+  }
+}

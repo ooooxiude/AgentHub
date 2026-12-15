@@ -1,0 +1,23 @@
+Stage 11 local development environment: no paid model/API calls.
+test_acl_and_lineage (tests.test_artifacts.ArtifactTests.test_acl_and_lineage) ... ok
+test_bridge_handoff_budget (tests.test_artifacts.ArtifactTests.test_bridge_handoff_budget) ... ok
+test_fence_and_run_isolation (tests.test_artifacts.ArtifactTests.test_fence_and_run_isolation) ... ok
+test_file_snapshot_and_path (tests.test_artifacts.ArtifactTests.test_file_snapshot_and_path) ... ok
+test_integrity_and_bounds (tests.test_artifacts.ArtifactTests.test_integrity_and_bounds) ... ok
+test_managed_acp_artifact_roundtrip (tests.test_artifacts.ArtifactTests.test_managed_acp_artifact_roundtrip) ... ok
+test_versions_dedup_restart (tests.test_artifacts.ArtifactTests.test_versions_dedup_restart) ... ok
+test_worktree_file_transfer (tests.test_artifacts.ArtifactTests.test_worktree_file_transfer) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 2.340s
+
+OK
+
+test_merge_cleanup (test_worktree.WorktreeTests.test_merge_cleanup) ... ok
+test_session_routing (test_worktree.WorktreeTests.test_session_routing) ... ok
+test_sync_and_divergence (test_worktree.WorktreeTests.test_sync_and_divergence) ... ok
+
+----------------------------------------------------------------------
+Ran 131 tests in 23.519s
+
+OK

@@ -1,0 +1,3 @@
+digraph G { graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.35, ranksep=0.65]; node [shape=box, style="rounded,filled", fillcolor="#f1f5f9", color="#64748b", fontname="DejaVu Sans", fontsize=11]; edge [color="#64748b", fontname="DejaVu Sans", fontsize=9];
+a [label="1 Submit request"]; b [label="2 Atomic run/message/task/event"]; c [label="3 Claim parent-ready task"]; d [label="4 Pi RPC turn"]; e [label="5 Authenticated delegate / complete"]; f [label="6 Finish attempt"]; g [label="7 Settle + acceptance"]; h [label="8 Event replay"]; a->b->c->d->e->f; e->b [label="child message/task only",constraint=false,style=dashed]; f->c [label="more queued tasks",constraint=false]; f->g->h;
+}

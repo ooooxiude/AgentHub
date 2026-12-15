@@ -1,0 +1,25 @@
+test_actual_overrun_blocks_next_admission (tests.test_cost_routing.CostTests.test_actual_overrun_blocks_next_admission) ... ok
+test_cache_cost (tests.test_cost_routing.CostTests.test_cache_cost) ... ok
+test_capability_delegation_idempotent_load (tests.test_cost_routing.CostTests.test_capability_delegation_idempotent_load) ... ok
+test_capability_http_scheduler (tests.test_cost_routing.CostTests.test_capability_http_scheduler) ... ok
+test_concurrency_and_unknown (tests.test_cost_routing.CostTests.test_concurrency_and_unknown) ... ok
+test_explicit_new_run_escalation (tests.test_cost_routing.CostTests.test_explicit_new_run_escalation) ... ok
+test_filter_cost_context_capability (tests.test_cost_routing.CostTests.test_filter_cost_context_capability) ... ok
+test_managed_usage_multiround (tests.test_cost_routing.CostTests.test_managed_usage_multiround) ... ok
+test_other_provider_registry_mock_only (tests.test_cost_routing.CostTests.test_other_provider_registry_mock_only) ... ok
+test_parallel_admission_atomic (tests.test_cost_routing.CostTests.test_parallel_admission_atomic) ... ok
+test_reserve_settle_idempotent (tests.test_cost_routing.CostTests.test_reserve_settle_idempotent) ... ok
+test_run_budget (tests.test_cost_routing.CostTests.test_run_budget) ... ok
+test_scheduler_real_bridge_mock_model (tests.test_cost_routing.CostTests.test_scheduler_real_bridge_mock_model) ... ok
+
+----------------------------------------------------------------------
+Ran 13 tests in 1.372s
+
+OK
+
+Full regression:
+
+----------------------------------------------------------------------
+Ran 144 tests in 25.206s
+
+OK

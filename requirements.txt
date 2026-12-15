@@ -1,0 +1,9 @@
+# Versions exercised by the Stage 08.1 clean-source regression environment.
+fastapi==0.128.2
+uvicorn==0.48.0
+anyio==4.13.0
+pydantic==2.13.5
+python-dotenv==1.2.2
+websockets==16.0
+# FastAPI TestClient and live integration tests
+httpx==0.28.1

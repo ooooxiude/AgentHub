@@ -1,0 +1,3 @@
+digraph G { graph [rankdir=LR, bgcolor="white", pad=0.25, nodesep=0.35, ranksep=0.65]; node [shape=box, style="rounded,filled", fillcolor="#f1f5f9", color="#64748b", fontname="DejaVu Sans", fontsize=11]; edge [color="#64748b", fontname="DejaVu Sans", fontsize=9];
+queued -> running [label="claim / attempt +1"]; queued -> cancelled [label="stop or isolate"]; running -> succeeded [label="RPC success + completion"]; running -> failed [label="failure"]; running -> interrupted [label="stop / timeout"]; running -> cancelled [label="terminal finish API"];
+}
