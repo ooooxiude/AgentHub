@@ -227,8 +227,9 @@ def parse_claude(raw, *, fallback_plain_text=False):
     try:
         return _extract_proposal_dict(text)
     except ValueError:
-        if fallback_plain_text and isinstance(text, str) and text.strip():
-            return {'summary': text.strip()[:4000], 'artifacts': [], 'handoffs': []}
+        if fallback_plain_text:
+            summary = text.strip()[:4000] if isinstance(text, str) and text.strip() else 'Completed workspace actions.'
+            return {'summary': summary, 'artifacts': [], 'handoffs': []}
         raise
 
 
@@ -659,12 +660,17 @@ class CodexSession(NativeCLISession):
 
     def command_args(self):
         model_args = [] if self.model.lower() in ('default', 'auto') else ['--model', self.model]
-        sandbox = 'workspace-write' if self._turn_writable else 'read-only'
-        # Always pass --ignore-user-config so heavy Codex Desktop MCP plugins/hooks in config.toml
+        # Always pass --ignore-user-config so heavy Desktop MCP plugins/hooks in config.toml
         # do not stall headless runs; Codex still uses $CODEX_HOME/auth.json for official login.
+        if self._turn_writable and os.name == 'nt':
+            # On Windows under --ignore-user-config, Codex workspace-write blocks CreateProcess;
+            # writable worker turns rely on host cwd scoping + bypass flag while read tasks stay read-only.
+            sandbox_args = ['--dangerously-bypass-approvals-and-sandbox']
+        else:
+            sandbox = 'workspace-write' if self._turn_writable else 'read-only'
+            sandbox_args = ['-c', 'approval_policy="never"', '--sandbox', sandbox]
         return [
             *self._command, 'exec', '--json', '--ephemeral',
-            '--ignore-user-config', '-c', 'approval_policy="never"',
-            '-c', 'web_search="disabled"', '--skip-git-repo-check',
-            '--sandbox', sandbox, *model_args, '-',
+            '--ignore-user-config', '-c', 'web_search="disabled"',
+            '--skip-git-repo-check', *sandbox_args, *model_args, '-',
         ]

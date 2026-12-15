@@ -389,7 +389,8 @@ class DynamicSchedulerTests(unittest.IsolatedAsyncioTestCase):
 
                 async def _invoke(self, prompt):
                     assert self._turn_writable
-                    assert 'workspace-write' in self.command_args()
+                    args = self.command_args()
+                    assert 'workspace-write' in args or '--dangerously-bypass-approvals-and-sandbox' in args
                     (self.workspace / 'math_ops.py').write_text('def mul(a, b): return a * b\n', encoding='utf-8')
                     return '\n'.join([
                         json.dumps({'type': 'item.completed', 'item': {'type': 'file_change', 'path': 'math_ops.py'}}),
