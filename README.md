@@ -1,17 +1,17 @@
 # AgentHub
 
-多 Agent 动态编排与自主协作平台（本地单用户工程）。通过独立异构 Agent 进程（Claude Code / Codex / Pi）、持久化消息总线与 Python Host 并发调度器，实现动态任务拆解、多依赖 DAG 并行执行与结果汇合。
+多 Agent 动态编排与自主协作平台（本地单用户工程）。通过独立异构 Agent 进程（**Claude Code** / **Codex** / **Pi**）、持久化消息总线与 Python Host 并发调度器，实现动态任务拆解、每任务动态角色分配、多依赖 DAG 并行执行与结果自动汇合。
 
 ## 核心能力
 
-- 动态多 Agent 池（`dynamic-pool`）：`Claude Code`、`Codex`、`Pi` 均为平等全能工程 Agent，不写死固定角色；提交给「自动编排 (Auto)」后由本轮 Coordinator 按任务动态分配子任务角色（`assigned_role`）与空闲 Agent。
-- 动态 DAG 并发调度：`plan_tasks` 支持多前驱依赖 `depends_on` 扇出/扇入与结果自动汇聚；`delegate_task` / `send_message` 支持 `auto` 与 `capability:<name>` 动态路由，`notify` 仅保存被动上下文；默认 3 Agent 并行并对共享目录显式写任务自动互斥。
-- SQLite 事务、原子领取、Request ID 幂等、Attempt fencing、停止屏障和保守故障恢复。
-- Workspace / Strict 权限模式、Allow/Ask/Deny、人工审批、Run 级 unittest 授权与可选 Git Worktree 隔离。
-- 独立审批计时、执行预算、失败分支隔离、显式验收契约和审查声明/文件摘要校验。
-- WebSocket 游标重放、实时协作泳道（含动态角色标签与 DAG 依赖连线）、工具审计、历史记录管理与环境自检面板。
+- **动态多 Agent 池（`dynamic-pool`）**：`Claude Code`、`Codex`、`Pi` 均为平等全能的工程 Agent，不再写死固定角色。向「自动编排 (Auto)」提交需求后，由本轮 Coordinator 根据任务复杂度动态决定单人完成，或拆分为多子任务并临时赋予最合适的角色（如后端实现、测试工程、文档撰写、代码审查）。
+- **多依赖 DAG 并行调度与扇入汇合**：通过 `plan_tasks` 在单事务内原子创建 1–8 个子任务与 `depends_on` 依赖边，默认开启 3 Agent 并发（`AGENTHUB_MAX_PARALLEL=3`）；前驱全部成功后自动解锁下游任务并汇聚上游结果注入上下文。
+- **共享目录写互斥与可选 Worktree 隔离**：`mode="read"` 任务默认并发执行；`mode="write"` 任务在共享工作区下自动串行写防冲突，开启 Git Worktree 后支持多 Agent 并行写并受控合并。
+- **动态路由与实时进展**：支持 `recipient="auto"` 与 `capability:<name>` 空闲优先负载均衡、`update_task_note` 实时进展上报与 `list_run_tasks` 任务板查询。
+- **事务一致性与执行治理**：SQLite 事务、原子领取、Request ID 幂等、Attempt fencing、停止屏障、失败分支与依赖级联隔离、执行预算及保守故障恢复。
+- **权限与可视化工作台**：Workspace / Strict 权限模式、人工审批与 Run 级 unittest 授权；WebSocket 游标重放、实时协作泳道（含动态角色标签与绿色虚线 DAG 依赖边）、工具审计、历史记录管理与环境自检面板。
 
-## 架构
+## 系统架构
 
 ```mermaid
 flowchart TD
@@ -36,63 +36,51 @@ flowchart TD
     RS --> DB
 ```
 
-详细设计与边界见 [架构说明](docs/ARCHITECTURE.md)，中转配置见 [Adworks 接入](docs/ADWORKS.md)，验证与面试表述见 [交付记录](docs/DELIVERY.md)。
+## 动态多 Agent 引擎配置
 
-## 启动（Windows）
-
-已使用 Windows、Python 3.13.5、Node.js 24.19.0、Pi 1.2.0 进行前期真实联调。当前 Pi CLI 路径按该版本本地安装布局解析（`~/.pi/agent/install/releases/1.2.0/.../dist/cli.js`）；其他安装方式须适配 `agent_runtime/pi_runtime.py`。Python 依赖版本见 `requirements.txt`；已有验证环境可直接复用。新环境可执行 `python -m pip install -r requirements.txt`，但不同平台兼容性需复验。
-
-1. 确认 `node --version`、`pi --version`，在 Pi 中完成模型认证，并检查 `pi --list-models`。
-2. 可选：`Copy-Item .env.example .env`（已有 `.env` 不覆盖）。默认三角色均为 `deepseek/deepseek-flash`。
-3. 执行 `python run_agenthub_progress.py`，打开 <http://127.0.0.1:8001/>。无需 npm build。
-4. 新建 Workspace，选择 Workspace Mode，提交任务。运行数据位于 `WorkDatabase/`，不可上传。
-
-## 模型与引擎配置
-
-| Agent ID | 引擎 Runtime | 说明 |
+| Agent ID | 引擎 Runtime | 默认能力与认证方式 |
 | --- | --- | --- |
-| `claude` | Claude Code CLI | 全能工程 Agent，动态承担 Coordinator 或子任务角色 |
-| `codex` | Codex CLI | 全能工程 Agent，支持官网登录或 API Key，动态承担任意子任务 |
-| `pi` | Pi RPC | 全能工程 Agent，原生工具与审批桥接，动态承担任意子任务 |
+| `claude` | Claude Code CLI | 全能工程 Agent；支持官方账号登录（`~/.claude`）或 `ANTHROPIC_API_KEY` + `ANTHROPIC_BASE_URL` |
+| `codex` | Codex CLI | 全能工程 Agent；支持官方账号登录（`~/.codex`）或 `OPENAI_API_KEY` + `OPENAI_BASE_URL` |
+| `pi` | Pi RPC | 全能工程 Agent；原生文件/工具审批桥接，复用本地 Pi 认证（`~/.pi/agent/auth.json`） |
 
-默认使用 `AGENTHUB_MODEL_PROFILE=dynamic-pool`（详见 [动态多 Agent 池配置指南](docs/NATIVE_CLI_SETUP.md)）；同时也支持 `deepseek` 全 Pi 基线与 `relay` 自定义中转配置（详见 [中转配置说明](docs/ADWORKS.md)）。模型与引擎配置在新建 Workspace 时固化。
+## 快速启动（Windows）
 
-## 测试
+环境要求：Python 3.11+、Node.js 20+、Pi CLI 1.2.0、Claude Code CLI、Codex CLI。
+
+```powershell
+# 1. 安装 Python 依赖与原生 Agent CLI
+python -m pip install -r requirements.txt
+npm install -g @anthropic-ai/claude-code @openai/codex
+
+# 2. 生成本地 .env（默认启用 dynamic-pool 与 3 Agent 并行）
+python scripts/setup_native_cli.py --mode dynamic-pool
+
+# 3. 完成认证（各 CLI 支持官方账号登录或填入 .env 密钥），然后运行环境自检
+python scripts/doctor.py --smoke
+
+# 4. 启动本地服务（无需前端构建）
+python run_agenthub_progress.py
+```
+
+打开 <http://127.0.0.1:8001/>，点击 **＋ 新建工作空间**，保持默认 **「自动编排 · 动态分工 (Auto)」** 与 **Workspace Mode** 即可提交任务。详细配置说明见 [动态多 Agent 池配置指南](docs/NATIVE_CLI_SETUP.md)。
+
+## 自动化测试
 
 ```powershell
 python -m unittest discover -s tests -p "test_*.py" -v
-python -m tests.test_scheduler_live
-python -m tests.test_notifications_live
 ```
 
-后两条需要真实 Pi 与可用模型账户，产生 API 费用，默认使用 DeepSeek 基线。中转联调另见配置指南。旧版历史测试数与精简版测试数不应混为一谈。
+## 安全与发布边界
 
-## 安全与发布
+- 服务仅绑定 `127.0.0.1:8001`，面向本地单用户使用；权限策略与 Run 级测试授权不是操作系统级沙箱，请勿在不可信仓库或含敏感凭据的目录中授予不必要权限。
+- 密钥与运行数据仅保存在 `.gitignore` 忽略的 `.env`、`WorkDatabase/` 及各 CLI 本地认证目录；提交推送前可执行 `python scripts/check_publish.py` 进行密钥与敏感路径检查。
 
-仅绑定 localhost；没有多用户认证或操作系统级沙箱。Shell、Python 代码和测试可产生任意副作用，Run 级测试授权不是沙箱。不要在不可信项目或带有敏感凭据的机器上授予不必要的权限。历史记录是逻辑删除，内存上下文不保证跨宿主重启恢复，文件摘要不能证明模型报告的测试真实性。
+## 文档索引
 
-密钥仅保存在忽略的 `.env` 或 Pi 本地认证配置。提交前执行 `python scripts/check_publish.py`。详见 [发布说明](PUBLISH.md)。
-
-本项目由 NexusFlow 初始工程演进而来，保留来源及第三方声明，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。上游完整许可待核实，不擅自声明整个项目的许可证。
-
-## 工程文档与交付索引
-
+- [动态多 Agent 池配置指南](docs/NATIVE_CLI_SETUP.md)
+- [架构说明](docs/ARCHITECTURE.md)
 - [产品需求及验收矩阵](docs/prd/AgentHub-PRD.md)
-- [15篇技术文档](docs/technical/README.md)
+- [技术专题文档](docs/technical/README.md)
 - [数据库 ER 图](docs/assets/database-er.svg)
-- [安全政策](SECURITY.md) · [贡献规范](CONTRIBUTING.md) · [变更记录](CHANGELOG.md)
-
-## Stage 09
-
-See [Stage 09 runtime adapters](docs/STAGE09.md) for implementation and validation boundaries.
-
-### Stage 09.1 — managed ACP collaboration
-See [Stage 09.1](docs/STAGE09.1.md) for the optional DeepSeek-only communication runtime, zero-cost regression tests and explicitly opt-in live smoke test. Default workspaces remain Pi. Managed ACP cannot perform code review or file/shell operations.
-
-## Stage 13+ — 动态多 Agent 池（Claude Code + Codex + Pi）与 DAG 编排
-
-- **动态多 Agent 池（`dynamic-pool`）**：`Claude Code (claude)`、`Codex (codex)`、`Pi (pi)` 均为全能通用 Worker，不再写死固定角色；用户直接提交给「自动编排 (Auto)」，由本轮 Coordinator 根据任务复杂度动态决定单人完成还是用 `plan_tasks` 拆解多依赖 DAG，并为每个子任务临时分配 `role`、`mode`（`read`/`write`）和空闲 Agent（`auto` / 指定引擎）。
-- **真实工作区读写与写互斥保护**：默认 `AGENTHUB_MAX_PARALLEL=3`；工作区模式下 `mode="write"` 任务开放 Claude Code（`Edit/Write/Bash`）与 Codex（`--sandbox workspace-write`）真实改代码，共享目录自动串行写防冲突，只读任务并发执行。
-- **一键配置与环境自检**：执行 `python scripts/setup_native_cli.py --mode dynamic-pool`（或 `--mode deepseek`）与 `python scripts/doctor.py --smoke`，前端左侧同步显示 3 个 Agent 就绪状态，泳道图展示动态分配角色与绿色虚线 DAG 依赖连线。
-
-详见 [动态多 Agent 池配置指南](docs/NATIVE_CLI_SETUP.md) · [Stage 13 设计边界](docs/STAGE13.md) · [项目系统学习与面试指南](docs/AgentHub_项目系统学习与面试指南.md)。真实实验默认禁用，不会作为 unittest 自动执行。
+- [安全政策](SECURITY.md) · [贡献规范](CONTRIBUTING.md) · [第三方声明](THIRD_PARTY_NOTICES.md)
